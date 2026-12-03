@@ -32,6 +32,10 @@ $script:PendingUnlockQuotaEnabled = $null
 $script:PendingConfigReload = $false
 # Remote "hibernate [HH:MM]" — hibernate when UnlockedSecondsToday >= threshold.
 $script:PendingHibernateAfterSeconds = $null
+# SCP host ICMP ping failure streak (1-minute cycle email backoff).
+$script:ScpPingFailStartedUtc = $null
+$script:ScpPingFailEmailsSent = 0
+$script:ScpPingLastEmailUtc = $null
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
@@ -1693,6 +1697,362 @@ function Clear-PendingHibernateAfterFromStateFile {
     return $true
 }
 
+function Get-PrimaryIPv4Address {
+    <#
+      Best-effort primary IPv4 for this machine (default-route interface first).
+      Skips loopback and APIPA. Returns $null when none can be determined.
+    #>
+    try {
+        $rows = @(Get-NetIPConfiguration -ErrorAction Stop |
+                Where-Object {
+                    $null -ne $_.IPv4DefaultGateway -and
+                    $null -ne $_.NetAdapter -and
+                    $_.NetAdapter.Status -eq 'Up'
+                })
+        foreach ($row in $rows) {
+            foreach ($a in @($row.IPv4Address)) {
+                $ip = [string]$a.IPAddress
+                if (-not [string]::IsNullOrWhiteSpace($ip) -and $ip -notlike '127.*') {
+                    return $ip.Trim()
+                }
+            }
+        }
+    }
+    catch { }
+
+    try {
+        $candidates = @(Get-NetIPAddress -AddressFamily IPv4 -AddressState Preferred -ErrorAction Stop |
+                Where-Object {
+                    $_.IPAddress -notlike '127.*' -and
+                    $_.IPAddress -notlike '169.254.*'
+                } |
+                Sort-Object InterfaceIndex)
+        if ($candidates.Count -gt 0) {
+            return ([string]$candidates[0].IPAddress).Trim()
+        }
+    }
+    catch { }
+
+    try {
+        foreach ($addr in [System.Net.Dns]::GetHostAddresses([System.Net.Dns]::GetHostName())) {
+            if ($addr.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) {
+                continue
+            }
+            $s = $addr.ToString()
+            if ($s -notlike '127.*' -and $s -notlike '169.254.*') {
+                return $s
+            }
+        }
+    }
+    catch { }
+
+    return $null
+}
+
+function Invoke-NonLanIpHibernateGuard {
+    <#
+      Every 1 minute (after daily unlocked-time SCP): if the primary IPv4 does
+      not start with "192.168.", email that address (retry until Send-MailMessage
+      succeeds), then hibernate. Hibernate is deferred when email cannot be sent.
+      Returns @{ Hibernating; Ip }.
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$DailyLogPath
+    )
+
+    $ip = Get-PrimaryIPv4Address
+    if ([string]::IsNullOrWhiteSpace($ip)) {
+        Write-LoggerEvent -Level WARN -Message (
+            'non-LAN IP guard: could not determine primary IPv4; skipping.')
+        return @{ Hibernating = $false; Ip = $null }
+    }
+
+    if ($ip.StartsWith('192.168.')) {
+        return @{ Hibernating = $false; Ip = $ip }
+    }
+
+    Write-LoggerEvent -Level WARN -Message (
+        ("non-LAN IP guard: primary IPv4 '{0}' does not start with 192.168.; " +
+            'emailing then hibernating.') -f $ip)
+
+    $body = @(
+        'Primary IPv4 address is outside the 192.168.0.0/16 LAN prefix.'
+        ''
+        ('IPv4: {0}' -f $ip)
+        ('TargetUsername: {0}' -f $Config.TargetUsername)
+    ) -join [Environment]::NewLine
+
+    $sent = $false
+    if (Get-Command Send-LoginTimeSmtpAlert -ErrorAction SilentlyContinue) {
+        # Block until the mail API reports success (or this cycle's budget is spent).
+        for ($attempt = 1; $attempt -le 12; $attempt++) {
+            try {
+                $sent = [bool](Send-LoginTimeSmtpAlert `
+                        -Subject ('Non-LAN IP {0}' -f $ip) `
+                        -Body $body `
+                        -AlertKey 'non-lan-ip-hibernate' `
+                        -BypassCooldown)
+            }
+            catch {
+                $sent = $false
+                $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'NonLanIp' `
+                    -Context ("SMTP send attempt {0}/12 failed" -f $attempt)
+            }
+            if ($sent) {
+                Write-LoggerEvent (
+                    'non-LAN IP guard: alert email sent (attempt {0}).' -f $attempt)
+                break
+            }
+            Write-LoggerEvent -Level WARN -Message (
+                'non-LAN IP guard: SMTP send attempt {0}/12 failed; retrying in 5s...' -f $attempt)
+            Start-Sleep -Seconds 5
+        }
+    }
+    else {
+        Write-LoggerEvent -Level ERROR -Message (
+            'non-LAN IP guard: Send-LoginTimeSmtpAlert not loaded; cannot email.')
+    }
+
+    $line = ('{0:yyyy-MM-dd HH:mm:ss} | NON_LAN_IP | ip={1} | email_sent={2}' -f `
+            (Get-Date), $ip, $sent)
+    try { Write-DailyLogLine -Path $DailyLogPath -Line $line } catch { }
+
+    if (-not $sent) {
+        Write-LoggerEvent -Level ERROR -Message (
+            'non-LAN IP guard: email not confirmed sent; hibernate deferred until next cycle.')
+        return @{ Hibernating = $false; Ip = $ip }
+    }
+
+    if (Get-Command Invoke-ComputerHibernate -ErrorAction SilentlyContinue) {
+        $hib = Invoke-ComputerHibernate
+        if ([bool]$hib.Ok) {
+            Write-LoggerEvent (
+                'non-LAN IP guard: hibernate requested after email ({0}).' -f $hib.Detail)
+            return @{ Hibernating = $true; Ip = $ip }
+        }
+        Write-LoggerEvent -Level ERROR -Message (
+            'non-LAN IP guard: hibernate failed after email: {0}' -f $hib.Detail)
+    }
+    else {
+        Write-LoggerEvent -Level ERROR -Message (
+            'non-LAN IP guard: Invoke-ComputerHibernate not loaded.')
+    }
+
+    return @{ Hibernating = $false; Ip = $ip }
+}
+
+function Test-ScpHostIcmpPing {
+    <#
+      One ICMP echo to HostName. Returns $true on reply, $false on timeout/error.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$HostName,
+        [int]$TimeoutMs = 3000
+    )
+
+    if ([string]::IsNullOrWhiteSpace($HostName)) {
+        return $false
+    }
+
+    try {
+        if (Get-Command Test-Connection -ErrorAction SilentlyContinue) {
+            # PS 5.1: -Count 1; Quiet returns bool. -ErrorAction Stop on hard failures.
+            $ok = Test-Connection -ComputerName $HostName.Trim() -Count 1 -Quiet `
+                -ErrorAction Stop
+            return [bool]$ok
+        }
+    }
+    catch { }
+
+    # Fallback: ping.exe (-w is timeout per echo in ms).
+    $pingExe = Join-Path $env:SystemRoot 'System32\ping.exe'
+    if (-not (Test-Path -LiteralPath $pingExe)) {
+        return $false
+    }
+    try {
+        $p = Start-Process -FilePath $pingExe `
+            -ArgumentList @('-n', '1', '-w', ([string][Math]::Max(500, $TimeoutMs)), $HostName.Trim()) `
+            -Wait -PassThru -WindowStyle Hidden -ErrorAction Stop
+        return ($null -ne $p -and [int]$p.ExitCode -eq 0)
+    }
+    catch {
+        return $false
+    }
+}
+
+function Reset-ScpHostPingFailureState {
+    $script:ScpPingFailStartedUtc = $null
+    $script:ScpPingFailEmailsSent = 0
+    $script:ScpPingLastEmailUtc = $null
+}
+
+function Invoke-ScpHostPingGuard {
+    <#
+      Every 1 minute (after non-LAN IP guard, before commands.txt): ICMP-ping
+      ScpHost. On failure, email with exponential spacing 1, 2, 4, 8, 16, 32…
+      minutes (gap after fail-start / prior email = 2^emailsSent minutes, capped).
+      Success clears the failure streak. Returns @{ Reachable; Emailed }.
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$DailyLogPath
+    )
+
+    $scpHost = ''
+    try { $scpHost = ([string]$Config.ScpHost).Trim() } catch { $scpHost = '' }
+    if ([string]::IsNullOrWhiteSpace($scpHost)) {
+        Reset-ScpHostPingFailureState
+        return @{ Reachable = $true; Emailed = $false }
+    }
+
+    $reachable = $false
+    try {
+        $reachable = [bool](Test-ScpHostIcmpPing -HostName $scpHost)
+    }
+    catch {
+        $reachable = $false
+    }
+
+    $nowUtc = [datetime]::UtcNow
+
+    if ($reachable) {
+        $emailedRecovery = $false
+        if ($null -ne $script:ScpPingFailStartedUtc) {
+            $downMin = ($nowUtc - [datetime]$script:ScpPingFailStartedUtc).TotalMinutes
+            $failEmails = 0
+            try { $failEmails = [int]$script:ScpPingFailEmailsSent } catch { $failEmails = 0 }
+            Write-LoggerEvent (
+                ("SCP ping: host '{0}' reachable again after {1:N1} min down " +
+                    "({2} alert email(s) sent).") -f `
+                    $scpHost, $downMin, $failEmails)
+
+            $body = @(
+                'SCP remote host is answering ICMP ping again.'
+                ''
+                ('ScpHost: {0}' -f $scpHost)
+                ('Failure streak started (UTC): {0:o}' -f [datetime]$script:ScpPingFailStartedUtc)
+                ('Down for (minutes): {0:N1}' -f $downMin)
+                ('Unreachable alert emails sent during outage: {0}' -f $failEmails)
+            ) -join [Environment]::NewLine
+
+            if (Get-Command Send-LoginTimeSmtpAlert -ErrorAction SilentlyContinue) {
+                try {
+                    $emailedRecovery = [bool](Send-LoginTimeSmtpAlert `
+                            -Subject ('SCP host ping recovered: {0}' -f $scpHost) `
+                            -Body $body `
+                            -AlertKey 'scp-host-ping-recovered' `
+                            -BypassCooldown)
+                }
+                catch {
+                    $emailedRecovery = $false
+                    $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpPing' `
+                        -Context 'SCP host ping-recovery SMTP alert failed'
+                }
+            }
+            else {
+                Write-LoggerEvent -Level ERROR -Message (
+                    'SCP ping: Send-LoginTimeSmtpAlert not loaded; cannot email recovery.')
+            }
+
+            if ($emailedRecovery) {
+                Write-LoggerEvent (
+                    "SCP ping: emailed recovery for host '{0}'." -f $scpHost)
+            }
+            else {
+                Write-LoggerEvent -Level WARN -Message (
+                    ("SCP ping: recovery email not sent for '{0}' " +
+                        '(streak still cleared).') -f $scpHost)
+            }
+
+            $okLine = ('{0:yyyy-MM-dd HH:mm:ss} | SCP_PING_OK | host={1} | down_minutes={2:N1} | email_sent={3}' -f `
+                    (Get-Date), $scpHost, $downMin, $emailedRecovery)
+            try { Write-DailyLogLine -Path $DailyLogPath -Line $okLine } catch { }
+        }
+        Reset-ScpHostPingFailureState
+        return @{ Reachable = $true; Emailed = [bool]$emailedRecovery }
+    }
+
+    if ($null -eq $script:ScpPingFailStartedUtc) {
+        $script:ScpPingFailStartedUtc = $nowUtc
+        $script:ScpPingFailEmailsSent = 0
+        $script:ScpPingLastEmailUtc = $null
+        Write-LoggerEvent -Level WARN -Message (
+            "SCP ping: host '{0}' not answering; starting failure streak." -f $scpHost)
+    }
+
+    $emailsSent = 0
+    try { $emailsSent = [int]$script:ScpPingFailEmailsSent } catch { $emailsSent = 0 }
+    if ($emailsSent -lt 0) { $emailsSent = 0 }
+
+    # Gap minutes before next email: 1, 2, 4, 8, 16, 32, ... (cap exponent at 15 → 32768 min).
+    $exp = [Math]::Min($emailsSent, 15)
+    $gapMinutes = [Math]::Pow(2.0, $exp)
+    $anchorUtc = $script:ScpPingFailStartedUtc
+    if ($emailsSent -gt 0 -and $null -ne $script:ScpPingLastEmailUtc) {
+        $anchorUtc = $script:ScpPingLastEmailUtc
+    }
+    $sinceAnchorMin = ($nowUtc - [datetime]$anchorUtc).TotalMinutes
+    $emailDue = ($sinceAnchorMin -ge $gapMinutes)
+
+    $failLine = ('{0:yyyy-MM-dd HH:mm:ss} | SCP_PING_FAIL | host={1} | emails_sent={2} | next_gap_min={3} | due={4}' -f `
+            (Get-Date), $scpHost, $emailsSent, $gapMinutes, $emailDue)
+    try { Write-DailyLogLine -Path $DailyLogPath -Line $failLine } catch { }
+
+    if (-not $emailDue) {
+        return @{ Reachable = $false; Emailed = $false }
+    }
+
+    $downMin = ($nowUtc - [datetime]$script:ScpPingFailStartedUtc).TotalMinutes
+    $body = @(
+        'SCP remote host is not answering ICMP ping.'
+        ''
+        ('ScpHost: {0}' -f $scpHost)
+        ('Failure streak started (UTC): {0:o}' -f [datetime]$script:ScpPingFailStartedUtc)
+        ('Down for (minutes): {0:N1}' -f $downMin)
+        ('Alert number in this streak: {0}' -f ($emailsSent + 1))
+        ('Next backoff gap after this email (minutes): {0}' -f ([Math]::Pow(2.0, [Math]::Min($emailsSent + 1, 15))))
+    ) -join [Environment]::NewLine
+
+    $sent = $false
+    if (Get-Command Send-LoginTimeSmtpAlert -ErrorAction SilentlyContinue) {
+        try {
+            # Own exponential schedule — do not also apply smtp.json CooldownMinutes.
+            $sent = [bool](Send-LoginTimeSmtpAlert `
+                    -Subject ('SCP host ping failed: {0}' -f $scpHost) `
+                    -Body $body `
+                    -AlertKey 'scp-host-ping-fail' `
+                    -BypassCooldown)
+        }
+        catch {
+            $sent = $false
+            $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpPing' `
+                -Context 'SCP host ping-fail SMTP alert failed'
+        }
+    }
+    else {
+        Write-LoggerEvent -Level ERROR -Message (
+            'SCP ping: Send-LoginTimeSmtpAlert not loaded; cannot email.')
+    }
+
+    if ($sent) {
+        $script:ScpPingFailEmailsSent = $emailsSent + 1
+        $script:ScpPingLastEmailUtc = $nowUtc
+        Write-LoggerEvent -Level WARN -Message (
+            ("SCP ping: emailed unreachable host '{0}' (alert #{1}; next gap {2} min).") -f `
+                $scpHost,
+            $script:ScpPingFailEmailsSent,
+            ([Math]::Pow(2.0, [Math]::Min($script:ScpPingFailEmailsSent, 15))))
+    }
+    else {
+        Write-LoggerEvent -Level WARN -Message (
+            ("SCP ping: email not sent for unreachable '{0}'; will retry when gap elapses.") -f `
+                $scpHost)
+    }
+
+    return @{ Reachable = $false; Emailed = [bool]$sent }
+}
+
 function Invoke-HibernateWarningInUserSession {
     <#
       Fire-and-forget topmost OK dialog in the target session (waitTimeoutMs=0).
@@ -2855,6 +3215,37 @@ while ($true) {
             catch {
                 $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpDaily' -Context (
                     'Unexpected SCP daily unlocked-time failure')
+            }
+
+            # After daily upload: if primary IPv4 is not 192.168.*, email then hibernate.
+            try {
+                if (Get-Command Invoke-NonLanIpHibernateGuard -ErrorAction SilentlyContinue) {
+                    $ipGuard = Invoke-NonLanIpHibernateGuard `
+                        -Config $config `
+                        -DailyLogPath $dailyPath
+                    if ([bool]$ipGuard.Hibernating) {
+                        Write-State -Path $statePath -State $state
+                        $lastPollUtc = $nowUtc
+                        continue
+                    }
+                }
+            }
+            catch {
+                $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'NonLanIp' -Context (
+                    'Unexpected non-LAN IP guard failure')
+            }
+
+            # Before commands.txt: ICMP ping ScpHost; email on failure with 1/2/4/8… backoff.
+            try {
+                if (Get-Command Invoke-ScpHostPingGuard -ErrorAction SilentlyContinue) {
+                    $null = Invoke-ScpHostPingGuard `
+                        -Config $config `
+                        -DailyLogPath $dailyPath
+                }
+            }
+            catch {
+                $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpPing' -Context (
+                    'Unexpected SCP host ping guard failure')
             }
         }
 

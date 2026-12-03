@@ -278,7 +278,9 @@ function Send-LoginTimeSmtpAlert {
         [string]$SmtpConfigPath = '',
         [string[]]$Attachment = @(),
         [int]$MaxAttachmentBytes = 5242880,
-        [int]$PreferredAttachmentBytes = 262144
+        [int]$PreferredAttachmentBytes = 262144,
+        # Critical alerts (e.g. non-LAN IP) must not be blocked by cooldown.
+        [switch]$BypassCooldown
     )
 
     $tempAttachments = New-Object System.Collections.Generic.List[string]
@@ -304,7 +306,8 @@ function Send-LoginTimeSmtpAlert {
             }
         }
 
-        if (-not (Test-SmtpAlertCooldownAllowsSend -AlertKey $key -CooldownMinutes ([int]$cfg.CooldownMinutes))) {
+        if (-not $BypassCooldown -and
+            -not (Test-SmtpAlertCooldownAllowsSend -AlertKey $key -CooldownMinutes ([int]$cfg.CooldownMinutes))) {
             return $false
         }
 

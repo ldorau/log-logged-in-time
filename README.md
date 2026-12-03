@@ -78,7 +78,12 @@ to `ScpUser@ScpHost:ScpRemoteDirectory/`. Uses OpenSSH `scp.exe` with key auth (
 
 When SCP-on-lock is enabled, Install and the daily self-update check also reconcile an outbound Windows Firewall **Allow** rule for `ScpHost:ScpPort` (`scripts/Allow-ScpOutboundFirewall.ps1`, prefix `SCP-Allow:`).
 
-When `ScpHost` / `ScpUser` / `ScpRemoteDirectory` are set, the monitor also runs a **1‑minute** cycle that uploads today’s unlocked-time log. At the **end** of that cycle it:
+When `ScpHost` / `ScpUser` / `ScpRemoteDirectory` are set, the monitor also runs a **1‑minute** cycle that uploads today’s unlocked-time log. After that upload (and still before remote commands), it:
+
+- Checks the machine’s **primary IPv4**. If the address does **not** start with `192.168.`, it emails that IP (retries until SMTP send succeeds; hibernate is deferred if email cannot be confirmed), then immediately hibernates via `shutdown /h`.
+- **ICMP-pings** `ScpHost`. If there is no reply, it emails a notification with exponential spacing (**1, 2, 4, 8, 16, 32…** minutes between alerts for the same outage). When the host starts answering again, it emails a recovery notification and clears the failure streak.
+
+At the **end** of that cycle it:
 
 1. Downloads `ScpRemoteDirectory/commands.txt` → `LogDirectory\commands\commands.txt` (missing remote file is OK; any other SCP failure is **FATAL**)
 2. Immediately uploads a **0-byte** `LogDirectory\commands-empty\commands.txt` to overwrite the remote `commands.txt` (SCP failure is **FATAL**)
