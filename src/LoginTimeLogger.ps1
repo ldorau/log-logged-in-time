@@ -1777,9 +1777,6 @@ function Invoke-NonLanIpHibernateGuard {
                 Write-LoggerEvent (
                     ("non-LAN IP guard: skipped for exempt account '{0}' " +
                         '(no IP check / email / hibernate this process).') -f $acct)
-                $skipLine = ('{0:yyyy-MM-dd HH:mm:ss} | NON_LAN_IP_SKIPPED | account={1}' -f `
-                        (Get-Date), $acct)
-                try { Write-DailyLogLine -Path $DailyLogPath -Line $skipLine } catch { }
             }
             return @{ Hibernating = $false; Ip = $null; Skipped = $true }
         }
