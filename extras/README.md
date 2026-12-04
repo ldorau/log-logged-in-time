@@ -12,6 +12,7 @@ Browser history CSV/DB export and SCP upload details: **[BROWSER-HISTORY.md](BRO
 | `scripts/Force-DnsToLocalResolver.ps1` | Point eligible adapters at a LAN DNS resolver and block outbound classic DNS (TCP/UDP 53) to everywhere else (IPv6 DNS blocked too). Managed rules use the `DNS-Force:` prefix. |
 | `scripts/Block-DoH-Firewall.ps1` | Block outbound DoH/DoT to known public encrypted-DNS resolver IPs. Managed rules use the `DoH-Block:` prefix. Provider list: `scripts/Block-DoH-Providers.json` (or embedded defaults). Skipped when the current account is `ldorau` / `GER\ldorau` (daily update also skips when `TargetUsername` is exempt). |
 | `scripts/Block-Vpn-Firewall.ps1` | Block outbound traffic to known commercial VPN endpoints on classic VPN ports (and 443 when enabled). Managed rules use the `VPN-Block:` prefix. Provider list: `scripts/Block-Vpn-Providers.json`. Same exempt-account skip as DoH. |
+| `scripts/Allow-IcmpPingFirewall.ps1` | Allow inbound ICMPv4/ICMPv6 Echo Request on all profiles so this computer answers ping. Managed rules use the `ICMP-Allow:` prefix. Manual only (not run by the monitor). |
 
 Forcing plain DNS to a LAN resolver does not stop browsers from using DoH/DoT
 on 443/853; the DoH helper does not replace port-53 forcing. VPN blocking is
@@ -88,6 +89,20 @@ Creates/reconciles an outbound **Allow** rule for TCP to `ScpHost:ScpPort` (pref
 ```
 
 When `ScpOnLockEnabled` is true and `ScpHost` is set, Install and the daily self-update check run this helper. `Status.ps1` reports `SCP-Allow: OK/FAIL` in that case.
+
+## Allow-IcmpPingFirewall.ps1
+
+Creates/reconciles inbound **Allow** rules for ICMPv4 Echo Request (type 8) and ICMPv6 Echo Request (type 128) on the Domain, Private, and Public profiles (prefix `ICMP-Allow:`). Replies need no extra rule: the firewall is stateful.
+
+```powershell
+.\scripts\Allow-IcmpPingFirewall.ps1
+.\scripts\Allow-IcmpPingFirewall.ps1 -RemoteAddress LocalSubnet
+.\scripts\Allow-IcmpPingFirewall.ps1 -IncludeIPv6:$false
+.\scripts\Allow-IcmpPingFirewall.ps1 -Verify
+.\scripts\Allow-IcmpPingFirewall.ps1 -Remove
+```
+
+An enabled inbound **Block** rule that matches ICMP still wins over these Allow rules. The script warns about such rules, and `-Verify` fails while any exist (exit 0 = OK, 1 = FAIL).
 
 ## How LoginTimeLogger may invoke them
 
