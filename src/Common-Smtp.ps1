@@ -427,6 +427,9 @@ function Send-LoginTimeSmtpAlert {
             $mailParams['Attachments'] = @($attachmentPaths)
         }
 
+        if (Get-Command Initialize-EnglishErrorCulture -ErrorAction SilentlyContinue) {
+            Initialize-EnglishErrorCulture
+        }
         Send-MailMessage @mailParams
 
         Set-SmtpAlertCooldownStamp -AlertKey $key
@@ -435,8 +438,12 @@ function Send-LoginTimeSmtpAlert {
     catch {
         try {
             if (Get-Command Write-ErrorMessage -ErrorAction SilentlyContinue) {
+                $errText = $_.Exception.Message
+                if (Get-Command Get-ExceptionMessageEnglish -ErrorAction SilentlyContinue) {
+                    $errText = Get-ExceptionMessageEnglish -Exception $_.Exception
+                }
                 $null = Write-ErrorMessage -Level WARN -Source 'SmtpAlert' -Message (
-                    "SMTP alert failed: $($_.Exception.Message)")
+                    "SMTP alert failed: {0}" -f $errText)
             }
         }
         catch { }

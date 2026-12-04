@@ -34,6 +34,169 @@ if ((Test-Path -LiteralPath $script:LoginTimeSmtpHelperPath) -and -not (Get-Comm
     . $script:LoginTimeSmtpHelperPath
 }
 
+function Initialize-EnglishErrorCulture {
+    <#
+      Force en-US so .NET / Win32 exception text is English on non-English Windows.
+    #>
+    try {
+        $en = [System.Globalization.CultureInfo]::GetCultureInfo('en-US')
+        [System.Globalization.CultureInfo]::DefaultThreadCurrentCulture = $en
+        [System.Globalization.CultureInfo]::DefaultThreadCurrentUICulture = $en
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = $en
+        [System.Threading.Thread]::CurrentThread.CurrentUICulture = $en
+    }
+    catch { }
+}
+
+function Get-SocketErrorMessageEnglish {
+    param([System.Net.Sockets.SocketError]$Code)
+    switch ($Code) {
+        ([System.Net.Sockets.SocketError]::ConnectionReset) {
+            return 'An existing connection was forcibly closed by the remote host.'
+        }
+        ([System.Net.Sockets.SocketError]::ConnectionAborted) {
+            return 'An established connection was aborted by the software in your host machine.'
+        }
+        ([System.Net.Sockets.SocketError]::ConnectionRefused) {
+            return 'No connection could be made because the target machine actively refused it.'
+        }
+        ([System.Net.Sockets.SocketError]::TimedOut) {
+            return 'A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.'
+        }
+        ([System.Net.Sockets.SocketError]::HostNotFound) {
+            return 'No such host is known.'
+        }
+        ([System.Net.Sockets.SocketError]::NetworkUnreachable) {
+            return 'A socket operation was attempted to an unreachable network.'
+        }
+        ([System.Net.Sockets.SocketError]::HostUnreachable) {
+            return 'A socket operation was attempted to an unreachable host.'
+        }
+        ([System.Net.Sockets.SocketError]::Shutdown) {
+            return 'A request to send or receive data was disallowed because the socket had already been shut down.'
+        }
+        ([System.Net.Sockets.SocketError]::NotConnected) {
+            return 'A request to send or receive data was disallowed because the socket is not connected.'
+        }
+        default {
+            return ('Socket error: {0} ({1})' -f [int]$Code, $Code)
+        }
+    }
+}
+
+function Get-Win32ErrorMessageEnglish {
+    param([int]$NativeErrorCode)
+    $prevUi = $null
+    $prevCult = $null
+    try {
+        $en = [System.Globalization.CultureInfo]::GetCultureInfo('en-US')
+        $prevUi = [System.Threading.Thread]::CurrentThread.CurrentUICulture
+        $prevCult = [System.Threading.Thread]::CurrentThread.CurrentCulture
+        [System.Threading.Thread]::CurrentThread.CurrentUICulture = $en
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = $en
+        return ([System.ComponentModel.Win32Exception]::new($NativeErrorCode)).Message
+    }
+    catch {
+        return ('Win32 error {0} (0x{0:X8})' -f $NativeErrorCode)
+    }
+    finally {
+        try {
+            if ($null -ne $prevUi) {
+                [System.Threading.Thread]::CurrentThread.CurrentUICulture = $prevUi
+            }
+            if ($null -ne $prevCult) {
+                [System.Threading.Thread]::CurrentThread.CurrentCulture = $prevCult
+            }
+        }
+        catch { }
+    }
+}
+
+function Get-SingleExceptionMessageEnglish {
+    <#
+      English text for one exception object (no inner walk).
+    #>
+    param([AllowNull()]$Exception)
+
+    if ($null -eq $Exception) {
+        return ''
+    }
+    try {
+        if ($Exception -is [System.Net.Sockets.SocketException]) {
+            return (Get-SocketErrorMessageEnglish -Code $Exception.SocketErrorCode)
+        }
+        if ($Exception -is [System.ComponentModel.Win32Exception]) {
+            return (Get-Win32ErrorMessageEnglish -NativeErrorCode ([int]$Exception.NativeErrorCode))
+        }
+        # Localized IOException often wraps SocketException on non-English Windows.
+        if ($Exception -is [System.IO.IOException] -and
+            $null -ne $Exception.InnerException -and
+            $Exception.InnerException -is [System.Net.Sockets.SocketException]) {
+            return 'Unable to write data to the transport connection'
+        }
+        return ([string]$Exception.Message)
+    }
+    catch {
+        try { return [string]$Exception.Message } catch { return $Exception.ToString() }
+    }
+}
+
+function Get-ExceptionMessageEnglish {
+    <#
+      Build an English message from an exception chain. Prefer SocketError /
+      Win32 codes over OS-localized Exception.Message (Polish etc.).
+    #>
+    param(
+        [AllowNull()]$Exception,
+        [switch]$ThisLevelOnly
+    )
+
+    if ($null -eq $Exception) {
+        return ''
+    }
+
+    Initialize-EnglishErrorCulture
+
+    if ($ThisLevelOnly) {
+        $one = Get-SingleExceptionMessageEnglish -Exception $Exception
+        if ([string]::IsNullOrWhiteSpace($one)) {
+            try { return [string]$Exception.ToString() } catch { return 'Unknown error' }
+        }
+        return $one.Trim()
+    }
+
+    $parts = New-Object System.Collections.Generic.List[string]
+    $cur = $Exception
+    $depth = 0
+    while ($null -ne $cur -and $depth -lt 8) {
+        $piece = Get-SingleExceptionMessageEnglish -Exception $cur
+        if (-not [string]::IsNullOrWhiteSpace($piece)) {
+            # Avoid duplicating the same text when outer IOException already
+            # embeds the inner English message after culture init.
+            $dup = $false
+            foreach ($existing in @($parts)) {
+                if ($existing -eq $piece -or $existing.Contains($piece) -or $piece.Contains($existing)) {
+                    $dup = $true
+                    break
+                }
+            }
+            if (-not $dup) {
+                $parts.Add($piece.Trim())
+            }
+        }
+        try { $cur = $cur.InnerException } catch { $cur = $null }
+        $depth++
+    }
+
+    if ($parts.Count -eq 0) {
+        try { return [string]$Exception.ToString() } catch { return 'Unknown error' }
+    }
+    return ($parts -join ': ')
+}
+
+# Apply as soon as shared error helpers load (monitor, install, SMTP, etc.).
+Initialize-EnglishErrorCulture
+
 function Get-DefaultAdministratorProfile {
     # Prefer the current interactive/elevated user's profile (e.g. C:\Users\AdminName).
     # Do not require the built-in Administrator account.
@@ -449,7 +612,7 @@ function Write-ErrorLogFile {
             $note = @(
                 "FAILED to write Administrator error log: $path"
                 "Fallback log: $fallbackPath"
-                "Write error: $($_.Exception.Message)"
+                ("Write error: {0}" -f (Get-ExceptionMessageEnglish -Exception $_.Exception))
                 $Text
             ) -join [Environment]::NewLine
             Add-Content -LiteralPath $fallbackPath -Value $note -Encoding UTF8
@@ -457,7 +620,8 @@ function Write-ErrorLogFile {
             return $fallbackPath
         }
         catch {
-            Write-Host ("WARNING: Could not write error log to '{0}' or TEMP fallback. Screen output only. Reason: {1}" -f $path, $_.Exception.Message) -ForegroundColor Yellow
+            Write-Host ("WARNING: Could not write error log to '{0}' or TEMP fallback. Screen output only. Reason: {1}" -f `
+                    $path, (Get-ExceptionMessageEnglish -Exception $_.Exception)) -ForegroundColor Yellow
             return $null
         }
     }
@@ -532,7 +696,7 @@ function Format-ErrorDetails {
         $lines.Add("Message: $($ErrorRecord.ToString())")
     }
     else {
-        $lines.Add("Message: $($ex.Message)")
+        $lines.Add(('Message: {0}' -f (Get-ExceptionMessageEnglish -Exception $ex)))
         $lines.Add("ExceptionType: $($ex.GetType().FullName)")
         try {
             $lines.Add(('HResult: 0x{0:X8}' -f $ex.HResult))
@@ -585,7 +749,10 @@ function Format-ErrorDetails {
     $inner = if ($null -ne $ex) { $ex.InnerException } else { $null }
     $depth = 0
     while ($null -ne $inner -and $depth -lt 8) {
-        $lines.Add(("InnerException[{0}]: {1}: {2}" -f $depth, $inner.GetType().FullName, $inner.Message))
+        $lines.Add(("InnerException[{0}]: {1}: {2}" -f `
+                $depth,
+            $inner.GetType().FullName,
+            (Get-ExceptionMessageEnglish -Exception $inner -ThisLevelOnly)))
         try {
             $lines.Add(('  HResult: 0x{0:X8}' -f $inner.HResult))
         }
