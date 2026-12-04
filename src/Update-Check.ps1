@@ -906,15 +906,36 @@ function Invoke-DailyDoHFirewallBlock {
     <#
       Runs Block-DoH-Firewall.ps1 once after a successful daily update check.
       Uses a child powershell.exe so the script's exit codes cannot stop the monitor.
+      Skipped when current or TargetUsername is ldorau / GER\ldorau.
     #>
     param(
         [Parameter(Mandatory)][string]$InstallRoot,
         [string]$ClonePath,
         [Parameter(Mandatory)]$UpdateState,
-        [Parameter(Mandatory)][string]$StatePath
+        [Parameter(Mandatory)][string]$StatePath,
+        $Config = $null
     )
 
     $UpdateState = ConvertTo-UpdateStateObject -State $UpdateState
+
+    $targetUser = ''
+    try {
+        if ($null -ne $Config) { $targetUser = [string]$Config.TargetUsername }
+    }
+    catch { $targetUser = '' }
+    if (Get-Command Test-ShouldSkipForExemptAccount -ErrorAction SilentlyContinue) {
+        $exempt = Test-ShouldSkipForExemptAccount -TargetUsername $targetUser
+        if ([bool]$exempt.Skip) {
+            $UpdateState.LastDoHBlockUtc = [datetime]::UtcNow.ToString('o')
+            $UpdateState.LastDoHBlockResult = 'skipped-exempt-account'
+            Write-UpdateState -Path $StatePath -State $UpdateState
+            Write-LoggerEvent (
+                ("Daily DoH/DoT firewall reconcile skipped for exempt account '{0}'.") -f `
+                    $exempt.Account)
+            return
+        }
+    }
+
     $scriptPath = $null
     $providersPath = $null
 
@@ -1080,15 +1101,36 @@ function Invoke-DailyScpOutboundAllow {
 function Invoke-DailyVpnFirewallBlock {
     <#
       Runs Block-Vpn-Firewall.ps1 once after a successful daily update check.
+      Skipped when current or TargetUsername is ldorau / GER\ldorau.
     #>
     param(
         [Parameter(Mandatory)][string]$InstallRoot,
         [string]$ClonePath,
         [Parameter(Mandatory)]$UpdateState,
-        [Parameter(Mandatory)][string]$StatePath
+        [Parameter(Mandatory)][string]$StatePath,
+        $Config = $null
     )
 
     $UpdateState = ConvertTo-UpdateStateObject -State $UpdateState
+
+    $targetUser = ''
+    try {
+        if ($null -ne $Config) { $targetUser = [string]$Config.TargetUsername }
+    }
+    catch { $targetUser = '' }
+    if (Get-Command Test-ShouldSkipForExemptAccount -ErrorAction SilentlyContinue) {
+        $exempt = Test-ShouldSkipForExemptAccount -TargetUsername $targetUser
+        if ([bool]$exempt.Skip) {
+            $UpdateState.LastVpnBlockUtc = [datetime]::UtcNow.ToString('o')
+            $UpdateState.LastVpnBlockResult = 'skipped-exempt-account'
+            Write-UpdateState -Path $StatePath -State $UpdateState
+            Write-LoggerEvent (
+                ("Daily VPN firewall reconcile skipped for exempt account '{0}'.") -f `
+                    $exempt.Account)
+            return
+        }
+    }
+
     $scriptPath = $null
     $providersPath = $null
 
@@ -1582,12 +1624,14 @@ function Invoke-LoginTimeLoggerUpdateCheck {
                 -InstallRoot $InstallRoot `
                 -ClonePath ([string]$Config.UpdateClonePath) `
                 -UpdateState $updateState `
-                -StatePath $statePath
+                -StatePath $statePath `
+                -Config $Config
             Invoke-DailyVpnFirewallBlock `
                 -InstallRoot $InstallRoot `
                 -ClonePath ([string]$Config.UpdateClonePath) `
                 -UpdateState $updateState `
-                -StatePath $statePath
+                -StatePath $statePath `
+                -Config $Config
             Invoke-DailyScpOutboundAllow `
                 -InstallRoot $InstallRoot `
                 -ClonePath ([string]$Config.UpdateClonePath) `
@@ -1643,12 +1687,14 @@ function Invoke-LoginTimeLoggerUpdateCheck {
                 -InstallRoot $InstallRoot `
                 -ClonePath ([string]$Config.UpdateClonePath) `
                 -UpdateState $updateState `
-                -StatePath $statePath
+                -StatePath $statePath `
+                -Config $Config
             Invoke-DailyVpnFirewallBlock `
                 -InstallRoot $InstallRoot `
                 -ClonePath ([string]$Config.UpdateClonePath) `
                 -UpdateState $updateState `
-                -StatePath $statePath
+                -StatePath $statePath `
+                -Config $Config
             Invoke-DailyScpOutboundAllow `
                 -InstallRoot $InstallRoot `
                 -ClonePath ([string]$Config.UpdateClonePath) `
@@ -1780,12 +1826,14 @@ function Invoke-LoginTimeLoggerUpdateCheck {
             -InstallRoot $InstallRoot `
             -ClonePath ([string]$Config.UpdateClonePath) `
             -UpdateState $updateState `
-            -StatePath $statePath
+            -StatePath $statePath `
+            -Config $Config
         Invoke-DailyVpnFirewallBlock `
             -InstallRoot $InstallRoot `
             -ClonePath ([string]$Config.UpdateClonePath) `
             -UpdateState $updateState `
-            -StatePath $statePath
+            -StatePath $statePath `
+            -Config $Config
         Invoke-DailyScpOutboundAllow `
             -InstallRoot $InstallRoot `
             -ClonePath ([string]$Config.UpdateClonePath) `

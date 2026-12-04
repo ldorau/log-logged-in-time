@@ -10,8 +10,8 @@ Browser history CSV/DB export and SCP upload details: **[BROWSER-HISTORY.md](BRO
 | Script | Role |
 |--------|------|
 | `scripts/Force-DnsToLocalResolver.ps1` | Point eligible adapters at a LAN DNS resolver and block outbound classic DNS (TCP/UDP 53) to everywhere else (IPv6 DNS blocked too). Managed rules use the `DNS-Force:` prefix. |
-| `scripts/Block-DoH-Firewall.ps1` | Block outbound DoH/DoT to known public encrypted-DNS resolver IPs. Managed rules use the `DoH-Block:` prefix. Provider list: `scripts/Block-DoH-Providers.json` (or embedded defaults). |
-| `scripts/Block-Vpn-Firewall.ps1` | Block outbound traffic to known commercial VPN endpoints on classic VPN ports (and 443 when enabled). Managed rules use the `VPN-Block:` prefix. Provider list: `scripts/Block-Vpn-Providers.json`. |
+| `scripts/Block-DoH-Firewall.ps1` | Block outbound DoH/DoT to known public encrypted-DNS resolver IPs. Managed rules use the `DoH-Block:` prefix. Provider list: `scripts/Block-DoH-Providers.json` (or embedded defaults). Skipped when the current account is `ldorau` / `GER\ldorau` (daily update also skips when `TargetUsername` is exempt). |
+| `scripts/Block-Vpn-Firewall.ps1` | Block outbound traffic to known commercial VPN endpoints on classic VPN ports (and 443 when enabled). Managed rules use the `VPN-Block:` prefix. Provider list: `scripts/Block-Vpn-Providers.json`. Same exempt-account skip as DoH. |
 
 Forcing plain DNS to a LAN resolver does not stop browsers from using DoH/DoT
 on 443/853; the DoH helper does not replace port-53 forcing. VPN blocking is

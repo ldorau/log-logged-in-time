@@ -119,6 +119,16 @@ trap {
     exit 1
 }
 
+# Never run for exempt accounts (ldorau / GER\ldorau).
+if (Get-Command Test-ShouldSkipForExemptAccount -ErrorAction SilentlyContinue) {
+    $exemptSkip = Test-ShouldSkipForExemptAccount
+    if ([bool]$exemptSkip.Skip) {
+        Write-Host ("Block-DoH-Firewall skipped for exempt account '{0}'." -f $exemptSkip.Account) `
+            -ForegroundColor Yellow
+        exit 0
+    }
+}
+
 if ($Remove -and $Verify) {
     Write-Host 'Specify only one of -Remove or -Verify (not both).' -ForegroundColor Red
     exit 1

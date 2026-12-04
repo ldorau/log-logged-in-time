@@ -197,6 +197,66 @@ function Get-ExceptionMessageEnglish {
 # Apply as soon as shared error helpers load (monitor, install, SMTP, etc.).
 Initialize-EnglishErrorCulture
 
+function Normalize-AccountNameForExemptCompare {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return ''
+    }
+    $n = $Name.Trim() -replace '/', '\'
+    while ($n.Contains('\\')) {
+        $n = $n.Replace('\\', '\')
+    }
+    return $n
+}
+
+function Test-IsLoginTimeExemptAccount {
+    <#
+      True when Name is ldorau or GER\ldorau (any slash/backslash spelling, case-insensitive).
+    #>
+    param([string]$Name)
+    $n = Normalize-AccountNameForExemptCompare -Name $Name
+    if ([string]::IsNullOrWhiteSpace($n)) {
+        return $false
+    }
+    return ($n -ieq 'ldorau' -or $n -ieq 'GER\ldorau')
+}
+
+function Test-ShouldSkipForExemptAccount {
+    <#
+      True when the current process identity or TargetUsername is an exempt
+      account (ldorau / GER\ldorau). Returns @{ Skip; Account }.
+    #>
+    param([string]$TargetUsername = '')
+
+    $names = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($TargetUsername)) {
+        $names.Add($TargetUsername.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
+        $names.Add($env:USERNAME.Trim())
+        if (-not [string]::IsNullOrWhiteSpace($env:USERDOMAIN)) {
+            $names.Add(('{0}\{1}' -f $env:USERDOMAIN.Trim(), $env:USERNAME.Trim()))
+        }
+    }
+    try {
+        $idName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if (-not [string]::IsNullOrWhiteSpace($idName)) {
+            $names.Add($idName)
+        }
+    }
+    catch { }
+
+    foreach ($raw in @($names)) {
+        if (Test-IsLoginTimeExemptAccount -Name $raw) {
+            return @{
+                Skip    = $true
+                Account = (Normalize-AccountNameForExemptCompare -Name $raw)
+            }
+        }
+    }
+    return @{ Skip = $false; Account = '' }
+}
+
 function Get-DefaultAdministratorProfile {
     # Prefer the current interactive/elevated user's profile (e.g. C:\Users\AdminName).
     # Do not require the built-in Administrator account.

@@ -3405,6 +3405,9 @@ function Invoke-ScpRemoteCommandsFile {
 
 function Normalize-AccountNameForHibernateCompare {
     param([string]$Name)
+    if (Get-Command Normalize-AccountNameForExemptCompare -ErrorAction SilentlyContinue) {
+        return (Normalize-AccountNameForExemptCompare -Name $Name)
+    }
     if ([string]::IsNullOrWhiteSpace($Name)) {
         return ''
     }
@@ -3420,6 +3423,9 @@ function Test-IsHibernateExemptAccount {
       True when Name is ldorau or GER\ldorau (any slash/backslash spelling, case-insensitive).
     #>
     param([string]$Name)
+    if (Get-Command Test-IsLoginTimeExemptAccount -ErrorAction SilentlyContinue) {
+        return [bool](Test-IsLoginTimeExemptAccount -Name $Name)
+    }
     $n = Normalize-AccountNameForHibernateCompare -Name $Name
     if ([string]::IsNullOrWhiteSpace($n)) {
         return $false
@@ -3433,6 +3439,14 @@ function Test-ShouldBlockComputerHibernate {
       exempt account (ldorau / GER\ldorau). Returns @{ Block; Account }.
     #>
     param([string]$TargetUsername = '')
+
+    if (Get-Command Test-ShouldSkipForExemptAccount -ErrorAction SilentlyContinue) {
+        $skip = Test-ShouldSkipForExemptAccount -TargetUsername $TargetUsername
+        return @{
+            Block   = [bool]$skip.Skip
+            Account = [string]$skip.Account
+        }
+    }
 
     $names = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrWhiteSpace($TargetUsername)) {
