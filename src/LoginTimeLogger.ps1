@@ -36,6 +36,8 @@ $script:PendingHibernateAfterSeconds = $null
 $script:ScpPingFailStartedUtc = $null
 $script:ScpPingFailEmailsSent = 0
 $script:ScpPingLastEmailUtc = $null
+# Log exempt non-LAN skip once per process (avoid per-minute spam).
+$script:NonLanIpExemptSkipLogged = $false
 
 $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
 if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
@@ -1751,15 +1753,37 @@ function Get-PrimaryIPv4Address {
 
 function Invoke-NonLanIpHibernateGuard {
     <#
-      Every 1 minute (after daily unlocked-time SCP): if the primary IPv4 does
+      Every 1 minute (first step of the 1-minute cycle): if the primary IPv4 does
       not start with "192.168.", email that address (retry until Send-MailMessage
       succeeds), then hibernate. Hibernate is deferred when email cannot be sent.
+      Entirely skipped when current or TargetUsername is ldorau / GER\ldorau.
       Returns @{ Hibernating; Ip }.
     #>
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$DailyLogPath
     )
+
+    $targetUser = ''
+    try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
+    if (Get-Command Test-ShouldBlockComputerHibernate -ErrorAction SilentlyContinue) {
+        $exempt = Test-ShouldBlockComputerHibernate -TargetUsername $targetUser
+        if ([bool]$exempt.Block) {
+            # Do not run IP check / email / hibernate for exempt accounts.
+            $acct = ''
+            try { $acct = [string]$exempt.Account } catch { $acct = $targetUser }
+            if (-not $script:NonLanIpExemptSkipLogged) {
+                $script:NonLanIpExemptSkipLogged = $true
+                Write-LoggerEvent (
+                    ("non-LAN IP guard: skipped for exempt account '{0}' " +
+                        '(no IP check / email / hibernate this process).') -f $acct)
+                $skipLine = ('{0:yyyy-MM-dd HH:mm:ss} | NON_LAN_IP_SKIPPED | account={1}' -f `
+                        (Get-Date), $acct)
+                try { Write-DailyLogLine -Path $DailyLogPath -Line $skipLine } catch { }
+            }
+            return @{ Hibernating = $false; Ip = $null; Skipped = $true }
+        }
+    }
 
     $ip = Get-PrimaryIPv4Address
     if ([string]::IsNullOrWhiteSpace($ip)) {
@@ -1824,8 +1848,6 @@ function Invoke-NonLanIpHibernateGuard {
         return @{ Hibernating = $false; Ip = $ip }
     }
 
-    $targetUser = ''
-    try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
     if (Get-Command Invoke-ComputerHibernate -ErrorAction SilentlyContinue) {
         $hib = Invoke-ComputerHibernate -TargetUsername $targetUser
         if ([bool]$hib.Ok) {
@@ -1897,23 +1919,52 @@ function Reset-ScpHostPingFailureState {
     $script:ScpPingLastEmailUtc = $null
 }
 
+function Test-SmtpAlertsReadyForPingGuard {
+    <#
+      True when smtp.json is enabled and complete enough to send alerts.
+    #>
+    if (-not (Get-Command Read-SmtpAlertConfig -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    if (-not (Get-Command Test-SmtpAlertConfigured -ErrorAction SilentlyContinue)) {
+        return $false
+    }
+    try {
+        $smtpCfg = Read-SmtpAlertConfig
+        return [bool](Test-SmtpAlertConfigured -SmtpConfig $smtpCfg)
+    }
+    catch {
+        return $false
+    }
+}
+
 function Invoke-ScpHostPingGuard {
     <#
-      Every 1 minute (after non-LAN IP guard, before commands.txt): ICMP-ping
-      ScpHost. On failure, email with exponential spacing 1, 2, 4, 8, 16, 32…
-      minutes (gap after fail-start / prior email = 2^emailsSent minutes, capped).
-      Success clears the failure streak. Returns @{ Reachable; Emailed }.
+      Every 1 minute (after heartbeat, before daily unlocked-time upload):
+      ICMP-ping ScpHost. On failure, email with exponential spacing 1, 2, 4, 8,
+      16, 32… minutes (gap after fail-start / prior email = 2^emailsSent, capped).
+      Success clears the failure streak. Skipped entirely when ScpHost/ScpUser
+      or SMTP alerts are not configured (remote dir / identity not required).
+      Returns @{ Reachable; Emailed; Skipped }.
     #>
     param(
         [Parameter(Mandatory)]$Config,
         [Parameter(Mandatory)][string]$DailyLogPath
     )
 
+    # Ping only needs ScpHost + ScpUser (remote dir / identity optional).
     $scpHost = ''
+    $scpUser = ''
     try { $scpHost = ([string]$Config.ScpHost).Trim() } catch { $scpHost = '' }
-    if ([string]::IsNullOrWhiteSpace($scpHost)) {
+    try { $scpUser = ([string]$Config.ScpUser).Trim() } catch { $scpUser = '' }
+    if ([string]::IsNullOrWhiteSpace($scpHost) -or [string]::IsNullOrWhiteSpace($scpUser)) {
         Reset-ScpHostPingFailureState
-        return @{ Reachable = $true; Emailed = $false }
+        return @{ Reachable = $true; Emailed = $false; Skipped = $true }
+    }
+
+    if (-not (Test-SmtpAlertsReadyForPingGuard)) {
+        Reset-ScpHostPingFailureState
+        return @{ Reachable = $true; Emailed = $false; Skipped = $true }
     }
 
     $reachable = $false
@@ -3207,37 +3258,15 @@ while ($true) {
             }
         }
 
-        # --- Every 1 minute (lock-signal check first, then heartbeat + daily SCP) ---
+        # --- Every 1 minute: non-LAN IP, lock-signal, heartbeat, SCP ping, daily SCP ---
         $ranOneMinuteScp = $false
         $dailyIntervalMin = [int]$script:ScpDailyLogIntervalMinutes
         if ($dailyIntervalMin -le 0) { $dailyIntervalMin = 1 }
         $dueDaily = ($nowUtc - $script:LastScpDailyLogUtc).TotalMinutes -ge $dailyIntervalMin
         if ($dueDaily) {
             $script:LastScpDailyLogUtc = $nowUtc
-            if (Get-Command Start-LockSignalTaskIfStale -ErrorAction SilentlyContinue) {
-                try {
-                    if (Start-LockSignalTaskIfStale -SignalPath ([string]$config.LockSignalPath)) {
-                        Write-LoggerEvent -Level WARN -Message (
-                            'Restarted LoginTimeLoggerLockSignal (lock-signal.json was stale/missing).')
-                    }
-                }
-                catch { }
-            }
-            $hb = '{0:yyyy-MM-dd HH:mm:ss} | HEARTBEAT | cumulative_today={1} | unlocked={2}' -f `
-                $nowLocal, (Format-Duration $state.UnlockedSecondsToday), $unlocked
-            Write-DailyLogLine -Path $dailyPath -Line $hb
-            try {
-                if (Get-Command Invoke-ScpDailyUnlockedTimeCopy -ErrorAction SilentlyContinue) {
-                    Invoke-ScpDailyUnlockedTimeCopy -Config $config
-                    $ranOneMinuteScp = $true
-                }
-            }
-            catch {
-                $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpDaily' -Context (
-                    'Unexpected SCP daily unlocked-time failure')
-            }
 
-            # After daily upload: if primary IPv4 is not 192.168.*, email then hibernate.
+            # 1) First: if primary IPv4 is not 192.168.*, email then hibernate.
             try {
                 if (Get-Command Invoke-NonLanIpHibernateGuard -ErrorAction SilentlyContinue) {
                     $ipGuard = Invoke-NonLanIpHibernateGuard `
@@ -3255,7 +3284,20 @@ while ($true) {
                     'Unexpected non-LAN IP guard failure')
             }
 
-            # Before commands.txt: ICMP ping ScpHost; email on failure with 1/2/4/8… backoff.
+            if (Get-Command Start-LockSignalTaskIfStale -ErrorAction SilentlyContinue) {
+                try {
+                    if (Start-LockSignalTaskIfStale -SignalPath ([string]$config.LockSignalPath)) {
+                        Write-LoggerEvent -Level WARN -Message (
+                            'Restarted LoginTimeLoggerLockSignal (lock-signal.json was stale/missing).')
+                    }
+                }
+                catch { }
+            }
+            $hb = '{0:yyyy-MM-dd HH:mm:ss} | HEARTBEAT | cumulative_today={1} | unlocked={2}' -f `
+                $nowLocal, (Format-Duration $state.UnlockedSecondsToday), $unlocked
+            Write-DailyLogLine -Path $dailyPath -Line $hb
+
+            # Before daily upload: ICMP ping ScpHost; email on failure with 1/2/4/8… backoff.
             try {
                 if (Get-Command Invoke-ScpHostPingGuard -ErrorAction SilentlyContinue) {
                     $null = Invoke-ScpHostPingGuard `
@@ -3266,6 +3308,17 @@ while ($true) {
             catch {
                 $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpPing' -Context (
                     'Unexpected SCP host ping guard failure')
+            }
+
+            try {
+                if (Get-Command Invoke-ScpDailyUnlockedTimeCopy -ErrorAction SilentlyContinue) {
+                    Invoke-ScpDailyUnlockedTimeCopy -Config $config
+                    $ranOneMinuteScp = $true
+                }
+            }
+            catch {
+                $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpDaily' -Context (
+                    'Unexpected SCP daily unlocked-time failure')
             }
         }
 
