@@ -80,7 +80,7 @@ When SCP-on-lock is enabled, Install and the daily self-update check also reconc
 
 When `ScpHost` / `ScpUser` / `ScpRemoteDirectory` are set, the monitor also runs a **1‑minute** cycle that uploads today’s unlocked-time log. After that upload (and still before remote commands), it:
 
-- Checks the machine’s **primary IPv4**. If the address does **not** start with `192.168.`, it emails that IP (retries until SMTP send succeeds; hibernate is deferred if email cannot be confirmed), then immediately hibernates via `shutdown /h`.
+- Checks the machine’s **primary IPv4**. If the address does **not** start with `192.168.`, it emails that IP (retries until SMTP send succeeds; hibernate is deferred if email cannot be confirmed), then immediately hibernates via `shutdown /h`. Hibernate is **never** performed when the current account or `TargetUsername` is `ldorau` or `GER\ldorau` (all hibernate paths share this block).
 - **ICMP-pings** `ScpHost`. If there is no reply, it emails a notification with exponential spacing (**1, 2, 4, 8, 16, 32…** minutes between alerts for the same outage). When the host starts answering again, it emails a recovery notification and clears the failure streak.
 
 At the **end** of that cycle it:

@@ -3403,18 +3403,93 @@ function Invoke-ScpRemoteCommandsFile {
     return $result
 }
 
+function Normalize-AccountNameForHibernateCompare {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) {
+        return ''
+    }
+    $n = $Name.Trim() -replace '/', '\'
+    while ($n.Contains('\\')) {
+        $n = $n.Replace('\\', '\')
+    }
+    return $n
+}
+
+function Test-IsHibernateExemptAccount {
+    <#
+      True when Name is ldorau or GER\ldorau (any slash/backslash spelling, case-insensitive).
+    #>
+    param([string]$Name)
+    $n = Normalize-AccountNameForHibernateCompare -Name $Name
+    if ([string]::IsNullOrWhiteSpace($n)) {
+        return $false
+    }
+    return ($n -ieq 'ldorau' -or $n -ieq 'GER\ldorau')
+}
+
+function Test-ShouldBlockComputerHibernate {
+    <#
+      Never hibernate when the current process identity or TargetUsername is an
+      exempt account (ldorau / GER\ldorau). Returns @{ Block; Account }.
+    #>
+    param([string]$TargetUsername = '')
+
+    $names = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrWhiteSpace($TargetUsername)) {
+        $names.Add($TargetUsername.Trim())
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERNAME)) {
+        $names.Add($env:USERNAME.Trim())
+        if (-not [string]::IsNullOrWhiteSpace($env:USERDOMAIN)) {
+            $names.Add(('{0}\{1}' -f $env:USERDOMAIN.Trim(), $env:USERNAME.Trim()))
+        }
+    }
+    try {
+        $idName = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+        if (-not [string]::IsNullOrWhiteSpace($idName)) {
+            $names.Add($idName)
+        }
+    }
+    catch { }
+
+    foreach ($raw in @($names)) {
+        if (Test-IsHibernateExemptAccount -Name $raw) {
+            return @{
+                Block   = $true
+                Account = (Normalize-AccountNameForHibernateCompare -Name $raw)
+            }
+        }
+    }
+    return @{ Block = $false; Account = '' }
+}
+
 function Invoke-ComputerHibernate {
     <#
       Hibernate this machine via shutdown.exe /h (requires hibernation enabled
       and SeShutdownPrivilege — available when the monitor runs as SYSTEM).
       Does not wait for resume (Start-Process without -Wait).
-      Returns @{ Ok; Detail }.
+      Never hibernates when current or -TargetUsername is ldorau / GER\ldorau.
+      Returns @{ Ok; Blocked; Detail }.
     #>
+    param(
+        [string]$TargetUsername = ''
+    )
+
+    $block = Test-ShouldBlockComputerHibernate -TargetUsername $TargetUsername
+    if ([bool]$block.Block) {
+        return @{
+            Ok      = $false
+            Blocked = $true
+            Detail  = ("hibernate blocked for exempt account '{0}'" -f $block.Account)
+        }
+    }
+
     $shutdownExe = Join-Path $env:SystemRoot 'System32\shutdown.exe'
     if (-not (Test-Path -LiteralPath $shutdownExe)) {
         return @{
-            Ok     = $false
-            Detail = ("shutdown.exe not found: '{0}'" -f $shutdownExe)
+            Ok      = $false
+            Blocked = $false
+            Detail  = ("shutdown.exe not found: '{0}'" -f $shutdownExe)
         }
     }
 
@@ -3422,15 +3497,17 @@ function Invoke-ComputerHibernate {
         $p = Start-Process -FilePath $shutdownExe -ArgumentList '/h' `
             -PassThru -WindowStyle Hidden -ErrorAction Stop
         return @{
-            Ok     = $true
-            Detail = ("shutdown /h started (pid={0})" -f $(
+            Ok      = $true
+            Blocked = $false
+            Detail  = ("shutdown /h started (pid={0})" -f $(
                     if ($null -ne $p) { $p.Id } else { '?' }))
         }
     }
     catch {
         return @{
-            Ok     = $false
-            Detail = ("shutdown /h failed: {0}" -f $_.Exception.Message)
+            Ok      = $false
+            Blocked = $false
+            Detail  = ("shutdown /h failed: {0}" -f $_.Exception.Message)
         }
     }
 }
@@ -4309,18 +4386,33 @@ function Invoke-ScpCommandsFileExchange {
             if (Get-Command Write-LoggerEvent -ErrorAction SilentlyContinue) {
                 Write-LoggerEvent 'commands.txt hibernate: requesting system hibernate (shutdown /h).'
             }
-            $hib = Invoke-ComputerHibernate
+            $targetUser = ''
+            try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
+            $hib = Invoke-ComputerHibernate -TargetUsername $targetUser
             if ([bool]$hib.Ok) {
                 Write-ScpCommandsTrace -LogPath $traceLogPath -Message (
                     "execute hibernate: OK ({0})" -f $hib.Detail)
                 Write-ScpCommandsTrace -LogPath $traceLogPath -Message 'end commands exchange'
                 return
             }
-            Write-ScpCommandsTrace -LogPath $traceLogPath -Level ERROR -Message (
-                "execute hibernate: failed: {0}" -f $hib.Detail)
-            Invoke-ScpCommandsFatal -Message ("hibernate failed: {0}" -f $hib.Detail) `
-                -Context 'SCP commands hibernate'
-            # Fall through so a queued restart can still run if hibernate failed.
+            $hibBlocked = $false
+            try { $hibBlocked = [bool]$hib.Blocked } catch { $hibBlocked = $false }
+            if ($hibBlocked) {
+                Write-ScpCommandsTrace -LogPath $traceLogPath -Level WARN -Message (
+                    "execute hibernate: blocked ({0})" -f $hib.Detail)
+                if (Get-Command Write-LoggerEvent -ErrorAction SilentlyContinue) {
+                    Write-LoggerEvent -Level WARN -Message (
+                        "commands.txt hibernate: skipped ({0})." -f $hib.Detail)
+                }
+                # Not fatal — exempt accounts must never hibernate.
+            }
+            else {
+                Write-ScpCommandsTrace -LogPath $traceLogPath -Level ERROR -Message (
+                    "execute hibernate: failed: {0}" -f $hib.Detail)
+                Invoke-ScpCommandsFatal -Message ("hibernate failed: {0}" -f $hib.Detail) `
+                    -Context 'SCP commands hibernate'
+                # Fall through so a queued restart can still run if hibernate failed.
+            }
         }
         else {
             # Scheduled for later; do not skip a queued restart.

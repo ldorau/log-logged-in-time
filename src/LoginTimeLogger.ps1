@@ -1824,15 +1824,25 @@ function Invoke-NonLanIpHibernateGuard {
         return @{ Hibernating = $false; Ip = $ip }
     }
 
+    $targetUser = ''
+    try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
     if (Get-Command Invoke-ComputerHibernate -ErrorAction SilentlyContinue) {
-        $hib = Invoke-ComputerHibernate
+        $hib = Invoke-ComputerHibernate -TargetUsername $targetUser
         if ([bool]$hib.Ok) {
             Write-LoggerEvent (
                 'non-LAN IP guard: hibernate requested after email ({0}).' -f $hib.Detail)
             return @{ Hibernating = $true; Ip = $ip }
         }
-        Write-LoggerEvent -Level ERROR -Message (
-            'non-LAN IP guard: hibernate failed after email: {0}' -f $hib.Detail)
+        $blocked = $false
+        try { $blocked = [bool]$hib.Blocked } catch { $blocked = $false }
+        if ($blocked) {
+            Write-LoggerEvent -Level WARN -Message (
+                'non-LAN IP guard: hibernate skipped ({0}).' -f $hib.Detail)
+        }
+        else {
+            Write-LoggerEvent -Level ERROR -Message (
+                'non-LAN IP guard: hibernate failed after email: {0}' -f $hib.Detail)
+        }
     }
     else {
         Write-LoggerEvent -Level ERROR -Message (
@@ -2190,9 +2200,19 @@ function Apply-PendingHibernate {
     Write-LoggerEvent (
         ("hibernate: cumulative {0} >= {1}; requesting shutdown /h." -f $cumLabel, $threshLabel))
 
+    $targetUser = ''
+    try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
     if (Get-Command Invoke-ComputerHibernate -ErrorAction SilentlyContinue) {
-        $hib = Invoke-ComputerHibernate
+        $hib = Invoke-ComputerHibernate -TargetUsername $targetUser
         if (-not [bool]$hib.Ok) {
+            $blocked = $false
+            try { $blocked = [bool]$hib.Blocked } catch { $blocked = $false }
+            if ($blocked) {
+                Write-LoggerEvent -Level WARN -Message (
+                    "hibernate: skipped ({0}); clearing schedule." -f $hib.Detail)
+                # Do not re-arm — exempt accounts must never hibernate.
+                return @{ State = $State; Hibernating = $false }
+            }
             Write-LoggerEvent -Level ERROR -Message (
                 "hibernate: shutdown /h failed: {0}" -f $hib.Detail)
             # Re-arm so the next poll can retry (keep warn-shown so no re-dialog).
