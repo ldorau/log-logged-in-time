@@ -36,6 +36,9 @@ $script:PendingHibernateAfterSeconds = $null
 $script:ScpPingFailStartedUtc = $null
 $script:ScpPingFailEmailsSent = 0
 $script:ScpPingLastEmailUtc = $null
+$script:ScpPingConsecutiveFails = 0
+$script:ScpPingFirstFailUtc = $null
+$script:ScpPingFailThreshold = 5
 # Log exempt non-LAN skip once per process (avoid per-minute spam).
 $script:NonLanIpExemptSkipLogged = $false
 
@@ -1914,6 +1917,8 @@ function Reset-ScpHostPingFailureState {
     $script:ScpPingFailStartedUtc = $null
     $script:ScpPingFailEmailsSent = 0
     $script:ScpPingLastEmailUtc = $null
+    $script:ScpPingConsecutiveFails = 0
+    $script:ScpPingFirstFailUtc = $null
 }
 
 function Test-SmtpAlertsReadyForPingGuard {
@@ -1938,9 +1943,11 @@ function Test-SmtpAlertsReadyForPingGuard {
 function Invoke-ScpHostPingGuard {
     <#
       Every 1 minute (after heartbeat, before daily unlocked-time upload):
-      ICMP-ping ScpHost. On failure, email with exponential spacing 1, 2, 4, 8,
-      16, 32… minutes (gap after fail-start / prior email = 2^emailsSent, capped).
-      Success clears the failure streak. Skipped entirely when ScpHost/ScpUser
+      ICMP-ping ScpHost. A failure streak starts only after
+      $script:ScpPingFailThreshold (5) failed pings in a row; it is dated from
+      the first of those pings. During a streak, email with exponential spacing
+      1, 2, 4, 8, 16, 32… minutes (gap after fail-start / prior email =
+      2^emailsSent, capped). Success clears the streak and the miss counter. Skipped entirely when ScpHost/ScpUser
       or SMTP alerts are not configured (remote dir / identity not required).
       Returns @{ Reachable; Emailed; Skipped }.
     #>
@@ -1976,6 +1983,12 @@ function Invoke-ScpHostPingGuard {
 
     if ($reachable) {
         $emailedRecovery = $false
+        if ($null -eq $script:ScpPingFailStartedUtc -and [int]$script:ScpPingConsecutiveFails -gt 0) {
+            Write-LoggerEvent (
+                ("SCP ping: host '{0}' answered again after {1} missed ping(s) " +
+                    '(below threshold {2}; no failure streak).') -f `
+                    $scpHost, [int]$script:ScpPingConsecutiveFails, [int]$script:ScpPingFailThreshold)
+        }
         if ($null -ne $script:ScpPingFailStartedUtc) {
             $downMin = ($nowUtc - [datetime]$script:ScpPingFailStartedUtc).TotalMinutes
             $failEmails = 0
@@ -2031,12 +2044,25 @@ function Invoke-ScpHostPingGuard {
         return @{ Reachable = $true; Emailed = [bool]$emailedRecovery }
     }
 
+    $script:ScpPingConsecutiveFails = [int]$script:ScpPingConsecutiveFails + 1
+    if ($null -eq $script:ScpPingFirstFailUtc) {
+        $script:ScpPingFirstFailUtc = $nowUtc
+    }
+
     if ($null -eq $script:ScpPingFailStartedUtc) {
-        $script:ScpPingFailStartedUtc = $nowUtc
+        $threshold = [int]$script:ScpPingFailThreshold
+        if ([int]$script:ScpPingConsecutiveFails -lt $threshold) {
+            $missLine = ('{0:yyyy-MM-dd HH:mm:ss} | SCP_PING_MISS | host={1} | consecutive={2} | threshold={3}' -f `
+                    (Get-Date), $scpHost, [int]$script:ScpPingConsecutiveFails, $threshold)
+            try { Write-DailyLogLine -Path $DailyLogPath -Line $missLine } catch { }
+            return @{ Reachable = $false; Emailed = $false }
+        }
+        $script:ScpPingFailStartedUtc = $script:ScpPingFirstFailUtc
         $script:ScpPingFailEmailsSent = 0
         $script:ScpPingLastEmailUtc = $null
         Write-LoggerEvent -Level WARN -Message (
-            "SCP ping: host '{0}' not answering; starting failure streak." -f $scpHost)
+            ("SCP ping: host '{0}' not answering ({1} pings in a row); starting failure streak.") -f `
+                $scpHost, [int]$script:ScpPingConsecutiveFails)
     }
 
     $emailsSent = 0
