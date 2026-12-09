@@ -318,6 +318,7 @@ try {
     $lockIntervals = @()
     $pendingHibernateAfterSeconds = $null
     $pendingHibernateWarnShown = $false
+    $forcedBreakPostponedUntilUtc = $null
     if (Test-Path -LiteralPath $statePath) {
         try {
             $existing = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -373,6 +374,11 @@ try {
                     $pendingHibernateWarnShown = $false
                 }
             }
+            $postponedRaw = Get-OptionalPropertyValue -InputObject $existing `
+                -Name 'ForcedBreakPostponedUntilUtc'
+            if ($null -ne $postponedRaw -and -not [string]::IsNullOrWhiteSpace([string]$postponedRaw)) {
+                $forcedBreakPostponedUntilUtc = [string]$postponedRaw
+            }
         }
         catch {
             Write-Host ("WARNING: could not parse existing state.json; treating previous as 0. {0}" -f `
@@ -416,6 +422,7 @@ try {
         LockIntervals                = @($lockIntervals)
         PendingHibernateAfterSeconds = $pendingHibernateAfterSeconds
         PendingHibernateWarnShown    = [bool]$pendingHibernateWarnShown
+        ForcedBreakPostponedUntilUtc = $forcedBreakPostponedUntilUtc
     }
 
     Write-StateFileAtomic -Path $statePath -State $newState

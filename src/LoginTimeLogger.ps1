@@ -602,7 +602,9 @@ function New-LoggerStateObject {
         # Remote hibernate HH:MM threshold (UnlockedSecondsToday); $null = none.
         [AllowNull()]$PendingHibernateAfterSeconds = $null,
         # True after the 5-minute pre-hibernate warning was shown for this schedule.
-        [bool]$PendingHibernateWarnShown = $false
+        [bool]$PendingHibernateWarnShown = $false,
+        # ISO UTC when a break postponed by Postpone-Break.ps1 restarts (null = none).
+        [AllowNull()]$ForcedBreakPostponedUntilUtc = $null
     )
 
     if ([string]::IsNullOrWhiteSpace($Date)) {
@@ -630,6 +632,11 @@ function New-LoggerStateObject {
     }
     $hibWarnShown = $false
     try { $hibWarnShown = [bool]$PendingHibernateWarnShown } catch { $hibWarnShown = $false }
+    $postponedUntil = $null
+    if ($null -ne $ForcedBreakPostponedUntilUtc -and
+        -not [string]::IsNullOrWhiteSpace([string]$ForcedBreakPostponedUntilUtc)) {
+        $postponedUntil = [string]$ForcedBreakPostponedUntilUtc
+    }
 
     return [pscustomobject]@{
         Date                     = [string]$Date
@@ -648,6 +655,7 @@ function New-LoggerStateObject {
         LockIntervals            = $intervals
         PendingHibernateAfterSeconds = $pendingHib
         PendingHibernateWarnShown = [bool]$hibWarnShown
+        ForcedBreakPostponedUntilUtc = $postponedUntil
     }
 }
 
@@ -674,6 +682,7 @@ function New-LoggerStateFrom {
         LockIntervals                = $State.LockIntervals
         PendingHibernateAfterSeconds = $State.PendingHibernateAfterSeconds
         PendingHibernateWarnShown    = $State.PendingHibernateWarnShown
+        ForcedBreakPostponedUntilUtc = $State.ForcedBreakPostponedUntilUtc
     }
     if ($null -ne $Set) {
         foreach ($k in $Set.Keys) {
@@ -809,6 +818,7 @@ function ConvertTo-LoggerStateObject {
     if ($null -ne $hibWarnRaw) {
         try { $hibWarnShown = [bool]$hibWarnRaw } catch { $hibWarnShown = $false }
     }
+    $postponedUntil = Get-OptionalPropertyValue -InputObject $State -Name 'ForcedBreakPostponedUntilUtc'
 
     return (New-LoggerStateObject `
             -Date $date `
@@ -823,7 +833,8 @@ function ConvertTo-LoggerStateObject {
             -CurrentLockStartUtc $lockStart `
             -LockIntervals $lockIntervals `
             -PendingHibernateAfterSeconds $pendingHib `
-            -PendingHibernateWarnShown $hibWarnShown)
+            -PendingHibernateWarnShown $hibWarnShown `
+            -ForcedBreakPostponedUntilUtc $postponedUntil)
 }
 
 function Get-LockedSecondsInWindow {
@@ -3107,6 +3118,53 @@ while ($true) {
         }
         catch { $minBreakMinutes = 5 }
 
+        # Break postponed by Postpone-Break.ps1: no forced breaks until the deadline,
+        # then restart a full UnlockQuotaMinBreakMinutes break.
+        $breakPostponed = $false
+        $postponedUntilText = [string]$state.ForcedBreakPostponedUntilUtc
+        if (-not [string]::IsNullOrWhiteSpace($postponedUntilText)) {
+            $postponedUntilUtc = $null
+            try {
+                $postponedUntilUtc = [datetime]::Parse($postponedUntilText, $null,
+                    [System.Globalization.DateTimeStyles]::RoundtripKind).ToUniversalTime()
+            }
+            catch { $postponedUntilUtc = $null }
+
+            if ($null -ne $postponedUntilUtc -and $nowUtc -lt $postponedUntilUtc) {
+                $breakPostponed = $true
+            }
+            elseif ($null -eq $postponedUntilUtc -or $forcedBreakDisabled -or -not $config.UnlockQuotaEnabled) {
+                $state = New-LoggerStateFrom -State $state -Set @{
+                    ForcedBreakPostponedUntilUtc = $null
+                }
+                Write-State -Path $statePath -State $state
+            }
+            else {
+                $breakRemain = [double]($minBreakMinutes * 60)
+                $resumeBucket = [int]$state.LastUnlockQuotaBucket
+                if ([int]$config.UnlockQuotaMinutes -gt 0) {
+                    $resumeBucket = [Math]::Max($resumeBucket, [int][Math]::Floor(
+                            $state.UnlockedSecondsToday / [double]([int]$config.UnlockQuotaMinutes * 60)))
+                }
+                $state = New-LoggerStateFrom -State $state -Set @{
+                    ForcedBreakPostponedUntilUtc = $null
+                    ForcedBreakRemainingSeconds  = $breakRemain
+                    LastUnlockQuotaBucket        = $resumeBucket
+                }
+                $script:UnlockQuotaRetryAfterUtc = [datetime]::MinValue
+                $resumeLine = ('{0:yyyy-MM-dd HH:mm:ss} | BREAK_RESUMED | cumulative_today={1} | min_break={2}' -f `
+                        $nowLocal, (Format-Duration $state.UnlockedSecondsToday), (Format-Duration $breakRemain))
+                try { Write-DailyLogLine -Path $dailyPath -Line $resumeLine } catch { }
+                Write-LoggerEvent (
+                    "Unlock-quota: postponed break started ({0} min required)." -f $minBreakMinutes)
+                Write-State -Path $statePath -State $state
+                $inMinBreak = $true
+            }
+        }
+        if ($breakPostponed) {
+            $inMinBreak = $false
+        }
+
         if ($inMinBreak) {
             # Require actual locked time: countdown only while locked; re-lock if awake.
             # Exception: if locked time in the rolling UnlockQuotaMinutes window already
@@ -3179,7 +3237,7 @@ while ($true) {
             $state.UnlockedSecondsToday += $elapsed
 
             if ($config.UnlockQuotaEnabled -and [int]$config.UnlockQuotaMinutes -gt 0 -and
-                -not $forcedBreakDisabled) {
+                -not $forcedBreakDisabled -and -not $breakPostponed) {
                 $quotaSeconds = [double]([int]$config.UnlockQuotaMinutes * 60)
                 $newBucket = [int][Math]::Floor($state.UnlockedSecondsToday / $quotaSeconds)
                 # At most one warning/lock per poll. Catch up the bucket only after a

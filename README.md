@@ -148,6 +148,8 @@ Set-ExecutionPolicy -Scope Process Bypass
 .\scripts\Reset-CumulativeTime.ps1 01:30:00     # set to 1h30m
 .\scripts\Reset-CumulativeTime.ps1 +00:15:00    # add 15m
 .\scripts\Reset-CumulativeTime.ps1 '-00:10:00'  # subtract 10m (quote the leading '-')
+.\scripts\Postpone-Break.ps1          # postpone the forced break in progress by 10 min
+.\scripts\Postpone-Break.ps1 30       # ... by 30 min (again while postponed = extend)
 .\scripts\Copy-LogsViaScp.ps1 -Force  # manual SCP of all day logs + errors + CSVs + state + config.json
 ```
 
@@ -182,6 +184,8 @@ It appears on `UNLOCKED_ACTIVE`, `LOCKED_OR_AWAY`, `HEARTBEAT`, and manual cumul
 | `CUMULATIVE_SET` | `Reset-CumulativeTime.ps1` set today's counter to an absolute time |
 | `CUMULATIVE_ADD` | `Reset-CumulativeTime.ps1` added (`+TIME`) |
 | `CUMULATIVE_DEC` | `Reset-CumulativeTime.ps1` subtracted (`-TIME`) |
+| `BREAK_POSTPONED` | `Postpone-Break.ps1` cancelled the forced break in progress until `until=` (`break_remaining_was=` = locked time it still needed) |
+| `BREAK_RESUMED` | Postponement ended; a full `min_break=` forced break started |
 
 Manual cumulative lines also include `previous=` (value before the change) and `adjustment=` (requested delta or absolute).
 
