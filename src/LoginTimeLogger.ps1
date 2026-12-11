@@ -1631,6 +1631,63 @@ function Apply-PendingDisableForcedBreak {
     return $State
 }
 
+function Get-MinecraftProcessNames {
+    <#
+      Distinct names of running processes whose name contains "minecraft"
+      (case-insensitive), e.g. MinecraftLauncher, Minecraft.Windows.
+    #>
+    $names = @()
+    try {
+        $names = @(Get-Process -ErrorAction SilentlyContinue |
+                Where-Object { $_.ProcessName -match '(?i)minecraft' } |
+                ForEach-Object { [string]$_.ProcessName } |
+                Sort-Object -Unique)
+    }
+    catch { $names = @() }
+    return $names
+}
+
+function Invoke-MinecraftForcedBreakGuard {
+    <#
+      Called just before an hourly forced break starts. Unless the current or
+      TargetUsername account is exempt (ldorau / GER\ldorau), a running
+      "minecraft" process cancels the break and applies disable-break for the
+      rest of the day (ForcedBreakDisabledDate=today, persisted to state.json).
+      Returns @{ Disabled; State }.
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][string]$Today,
+        [Parameter(Mandatory)][string]$DailyLogPath,
+        [Parameter(Mandatory)][string]$StatePath
+    )
+
+    $exempt = Test-ShouldSkipForExemptAccount -TargetUsername ([string]$Config.TargetUsername)
+    if ($exempt.Skip) {
+        return @{ Disabled = $false; State = $State }
+    }
+
+    $processNames = @(Get-MinecraftProcessNames)
+    if ($processNames.Count -eq 0) {
+        return @{ Disabled = $false; State = $State }
+    }
+
+    $State = New-LoggerStateFrom -State $State -Set @{
+        ForcedBreakDisabledDate      = $Today
+        ForcedBreakRemainingSeconds  = 0
+        ForcedBreakPostponedUntilUtc = $null
+    }
+    $processList = $processNames -join ','
+    $line = ('{0:yyyy-MM-dd HH:mm:ss} | DISABLE_FORCED_BREAK | cumulative_today={1} | until_date={2} | reason=minecraft | process={3}' -f `
+            (Get-Date), (Format-Duration $State.UnlockedSecondsToday), $Today, $processList)
+    try { Write-DailyLogLine -Path $DailyLogPath -Line $line } catch { }
+    Write-LoggerEvent (
+        "Forced hourly break disabled for {0}: minecraft process running ({1})." -f $Today, $processList)
+    Write-State -Path $StatePath -State $State
+    return @{ Disabled = $true; State = $State }
+}
+
 function Format-HibernateThresholdHhMmLocal {
     param([Parameter(Mandatory)][double]$Seconds)
     if (Get-Command Format-HibernateThresholdHhMm -ErrorAction SilentlyContinue) {
@@ -3140,25 +3197,33 @@ while ($true) {
                 Write-State -Path $statePath -State $state
             }
             else {
-                $breakRemain = [double]($minBreakMinutes * 60)
-                $resumeBucket = [int]$state.LastUnlockQuotaBucket
-                if ([int]$config.UnlockQuotaMinutes -gt 0) {
-                    $resumeBucket = [Math]::Max($resumeBucket, [int][Math]::Floor(
-                            $state.UnlockedSecondsToday / [double]([int]$config.UnlockQuotaMinutes * 60)))
+                $minecraftGuard = Invoke-MinecraftForcedBreakGuard -Config $config -State $state `
+                    -Today $today -DailyLogPath $dailyPath -StatePath $statePath
+                $state = $minecraftGuard.State
+                if ($minecraftGuard.Disabled) {
+                    $forcedBreakDisabled = $true
                 }
-                $state = New-LoggerStateFrom -State $state -Set @{
-                    ForcedBreakPostponedUntilUtc = $null
-                    ForcedBreakRemainingSeconds  = $breakRemain
-                    LastUnlockQuotaBucket        = $resumeBucket
+                else {
+                    $breakRemain = [double]($minBreakMinutes * 60)
+                    $resumeBucket = [int]$state.LastUnlockQuotaBucket
+                    if ([int]$config.UnlockQuotaMinutes -gt 0) {
+                        $resumeBucket = [Math]::Max($resumeBucket, [int][Math]::Floor(
+                                $state.UnlockedSecondsToday / [double]([int]$config.UnlockQuotaMinutes * 60)))
+                    }
+                    $state = New-LoggerStateFrom -State $state -Set @{
+                        ForcedBreakPostponedUntilUtc = $null
+                        ForcedBreakRemainingSeconds  = $breakRemain
+                        LastUnlockQuotaBucket        = $resumeBucket
+                    }
+                    $script:UnlockQuotaRetryAfterUtc = [datetime]::MinValue
+                    $resumeLine = ('{0:yyyy-MM-dd HH:mm:ss} | BREAK_RESUMED | cumulative_today={1} | min_break={2}' -f `
+                            $nowLocal, (Format-Duration $state.UnlockedSecondsToday), (Format-Duration $breakRemain))
+                    try { Write-DailyLogLine -Path $dailyPath -Line $resumeLine } catch { }
+                    Write-LoggerEvent (
+                        "Unlock-quota: postponed break started ({0} min required)." -f $minBreakMinutes)
+                    Write-State -Path $statePath -State $state
+                    $inMinBreak = $true
                 }
-                $script:UnlockQuotaRetryAfterUtc = [datetime]::MinValue
-                $resumeLine = ('{0:yyyy-MM-dd HH:mm:ss} | BREAK_RESUMED | cumulative_today={1} | min_break={2}' -f `
-                        $nowLocal, (Format-Duration $state.UnlockedSecondsToday), (Format-Duration $breakRemain))
-                try { Write-DailyLogLine -Path $dailyPath -Line $resumeLine } catch { }
-                Write-LoggerEvent (
-                    "Unlock-quota: postponed break started ({0} min required)." -f $minBreakMinutes)
-                Write-State -Path $statePath -State $state
-                $inMinBreak = $true
             }
         }
         if ($breakPostponed) {
@@ -3272,33 +3337,45 @@ while ($true) {
                         Write-State -Path $statePath -State $state
                     }
                     else {
-                        $launched = $false
-                        try {
-                            $launched = [bool](Invoke-UnlockQuotaWarningAndLock `
-                                    -Config $config `
-                                    -WarningScriptPath $warnScript `
-                                    -ElapsedMinutes $elapsedMinutes `
-                                    -UnlockedSeconds ([double]$state.UnlockedSecondsToday))
-                        }
-                        catch {
-                            $launched = $false
-                            $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'UnlockQuota' -Context (
-                                'Unlock-quota warning/lock launch failed')
-                        }
-                        if ($launched) {
-                            $breakRemain = [double]($minBreakMinutes * 60)
+                        $minecraftGuard = Invoke-MinecraftForcedBreakGuard -Config $config -State $state `
+                            -Today $today -DailyLogPath $dailyPath -StatePath $statePath
+                        $state = $minecraftGuard.State
+                        if ($minecraftGuard.Disabled) {
+                            $forcedBreakDisabled = $true
                             $state = New-LoggerStateFrom -State $state -Set @{
-                                LastUnlockQuotaBucket       = $newBucket
-                                ForcedBreakRemainingSeconds = $breakRemain
+                                LastUnlockQuotaBucket = $newBucket
                             }
-                            $script:UnlockQuotaRetryAfterUtc = [datetime]::MinValue
-                            Write-LoggerEvent (
-                                "Unlock-quota: min locked break started ({0} min required)." -f `
-                                    $minBreakMinutes)
                             Write-State -Path $statePath -State $state
                         }
                         else {
-                            $script:UnlockQuotaRetryAfterUtc = [datetime]::UtcNow.AddSeconds(60)
+                            $launched = $false
+                            try {
+                                $launched = [bool](Invoke-UnlockQuotaWarningAndLock `
+                                        -Config $config `
+                                        -WarningScriptPath $warnScript `
+                                        -ElapsedMinutes $elapsedMinutes `
+                                        -UnlockedSeconds ([double]$state.UnlockedSecondsToday))
+                            }
+                            catch {
+                                $launched = $false
+                                $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'UnlockQuota' -Context (
+                                    'Unlock-quota warning/lock launch failed')
+                            }
+                            if ($launched) {
+                                $breakRemain = [double]($minBreakMinutes * 60)
+                                $state = New-LoggerStateFrom -State $state -Set @{
+                                    LastUnlockQuotaBucket       = $newBucket
+                                    ForcedBreakRemainingSeconds = $breakRemain
+                                }
+                                $script:UnlockQuotaRetryAfterUtc = [datetime]::MinValue
+                                Write-LoggerEvent (
+                                    "Unlock-quota: min locked break started ({0} min required)." -f `
+                                        $minBreakMinutes)
+                                Write-State -Path $statePath -State $state
+                            }
+                            else {
+                                $script:UnlockQuotaRetryAfterUtc = [datetime]::UtcNow.AddSeconds(60)
+                            }
                         }
                     }
                 }
