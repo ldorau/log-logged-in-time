@@ -26,7 +26,7 @@ $script:PendingDisableForcedBreak = $false
 # True when disable-break was already written to state.json during commands exchange
 # (so Apply-PendingDisableForcedBreak only syncs live $state and skips a second day-log line).
 $script:DisableForcedBreakDiskSaved = $false
-# Remote "setUnlockQuotaEnabled [t|f]" — persist UnlockQuotaEnabled ($null = none).
+# Remote "set-break [t|f]" — persist UnlockQuotaEnabled ($null = none).
 $script:PendingUnlockQuotaEnabled = $null
 # Remote "download-config" — reload runtime config.json on next poll.
 $script:PendingConfigReload = $false
@@ -593,7 +593,7 @@ function New-LoggerStateObject {
         [string]$InstalledCommitSha = '',
         [string]$ForcedBreakDisabledDate = '',
         [double]$ForcedBreakRemainingSeconds = 0,
-        # $null = none; $true/$false = remote setUnlockQuotaEnabled pending config write.
+        # $null = none; $true/$false = remote set-break pending config write.
         [AllowNull()]$PendingUnlockQuotaEnabled = $null,
         # ISO UTC when the current locked period began (null while unlocked).
         [AllowNull()]$CurrentLockStartUtc = $null,
@@ -649,7 +649,7 @@ function New-LoggerStateObject {
         ForcedBreakDisabledDate  = [string]$ForcedBreakDisabledDate
         # Seconds of actual locked time still required for the current min-break window.
         ForcedBreakRemainingSeconds = [double]$ForcedBreakRemainingSeconds
-        # Pending setUnlockQuotaEnabled value until config.json is written; then cleared.
+        # Pending set-break value until config.json is written; then cleared.
         PendingUnlockQuotaEnabled = $pendingUq
         CurrentLockStartUtc      = $lockStart
         LockIntervals            = $intervals
@@ -2322,7 +2322,7 @@ function Apply-PendingHibernate {
 
 function Save-UnlockQuotaEnabledPendingToStateFile {
     <#
-      Persist remote setUnlockQuotaEnabled into state.json immediately (before
+      Persist remote set-break into state.json immediately (before
       update/restart). Cleared after UnlockQuotaEnabled is written to config.json.
     #>
     param(
@@ -2333,7 +2333,7 @@ function Save-UnlockQuotaEnabledPendingToStateFile {
     $logDir = ''
     try { $logDir = [string]$Config.LogDirectory } catch { $logDir = '' }
     if ([string]::IsNullOrWhiteSpace($logDir)) {
-        throw 'LogDirectory missing; cannot persist setUnlockQuotaEnabled to state.json.'
+        throw 'LogDirectory missing; cannot persist set-break to state.json.'
     }
 
     $statePath = Get-StatePath -LogDirectory $logDir
@@ -2357,10 +2357,10 @@ function Save-UnlockQuotaEnabledPendingToStateFile {
     }
 
     Write-State -Path $statePath -State $state
-    Write-LoggerEvent ("setUnlockQuotaEnabled {0} persisted to state.json (pending config.json write)." -f `
+    Write-LoggerEvent ("set-break {0} persisted to state.json (pending config.json write)." -f `
             $(if ($Enabled) { 't' } else { 'f' }))
     Write-DebugLog -Source 'UnlockQuota' -Message (
-        "setUnlockQuotaEnabled pending saved; PendingUnlockQuotaEnabled={0}; path={1}" -f `
+        "set-break pending saved; PendingUnlockQuotaEnabled={0}; path={1}" -f `
             $(if ($Enabled) { 'true' } else { 'false' }), $statePath)
     return $true
 }
@@ -2404,7 +2404,7 @@ function Set-RuntimeUnlockQuotaEnabled {
 
 function Apply-PendingUnlockQuotaEnabled {
     <#
-      Remote commands.txt "setUnlockQuotaEnabled [t|f]":
+      Remote commands.txt "set-break [t|f]":
       write UnlockQuotaEnabled to config.json, apply live, then clear
       PendingUnlockQuotaEnabled from state.json (and in-memory pending).
       Source of pending: $script:PendingUnlockQuotaEnabled, else state.json.
@@ -2453,10 +2453,10 @@ function Apply-PendingUnlockQuotaEnabled {
         Write-DailyLogLine -Path $DailyLogPath -Line $line
     }
     catch { }
-    Write-LoggerEvent ("UnlockQuotaEnabled set to {0} (remote setUnlockQuotaEnabled; cleared state pending)." -f `
+    Write-LoggerEvent ("UnlockQuotaEnabled set to {0} (remote set-break; cleared state pending)." -f `
             $(if ($enabled) { 'true' } else { 'false' }))
     Write-DebugLog -Source 'UnlockQuota' -Message (
-        "setUnlockQuotaEnabled applied; UnlockQuotaEnabled={0}; state pending cleared" -f `
+        "set-break applied; UnlockQuotaEnabled={0}; state pending cleared" -f `
             $(if ($enabled) { 'true' } else { 'false' }))
 
     return @{ State = $State; Config = $Config }
@@ -2986,7 +2986,7 @@ try {
     }
     catch { }
 
-    # Replay setUnlockQuotaEnabled pending from state.json (survives update/restart).
+    # Replay set-break pending from state.json (survives update/restart).
     if ($null -ne $state.PendingUnlockQuotaEnabled -and
         (Get-Command Apply-PendingUnlockQuotaEnabled -ErrorAction SilentlyContinue)) {
         try {
@@ -3430,7 +3430,7 @@ while ($true) {
                 $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpCommands' -Context (
                     'Unexpected SCP commands.txt exchange failure')
             }
-            # Remote commands.txt "reset [[+|-]TIME]" — apply to live state this poll.
+            # Remote commands.txt "reset-time [[+|-]TIME]" — apply to live state this poll.
             if (Get-Command Apply-PendingCumulativeResets -ErrorAction SilentlyContinue) {
                 try {
                     $state = Apply-PendingCumulativeResets -State $state -Config $config
@@ -3461,7 +3461,7 @@ while ($true) {
             }
         }
 
-        # Remote commands.txt "setUnlockQuotaEnabled [t|f]" — config.json write + clear state pending.
+        # Remote commands.txt "set-break [t|f]" — config.json write + clear state pending.
         $uqPending = ($null -ne $script:PendingUnlockQuotaEnabled)
         if (-not $uqPending) {
             try { $uqPending = ($null -ne $state.PendingUnlockQuotaEnabled) } catch { $uqPending = $false }

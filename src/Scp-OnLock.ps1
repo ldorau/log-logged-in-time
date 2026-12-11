@@ -13,7 +13,7 @@ $script:LastBHistorySourceWriteUtc = $null
 $script:LastBHistoryScpSucceeded = $false
 # Per staged leaf (log-history-op-<profile> / log-history-ch-<profile>): WriteUtc + Succeeded.
 $script:LastBHistoryStateByLeaf = @{}
-# Remote commands.txt "reset [[+|-]TIME]" adjustments applied by the monitor poll loop.
+# Remote commands.txt "reset-time [[+|-]TIME]" adjustments applied by the monitor poll loop.
 # Use ArrayList (not List[object]): @($list[object]) throws ArgumentException under PS 5.1 StrictMode.
 $script:PendingCumulativeResets = New-Object System.Collections.ArrayList
 # Remote commands.txt "break" — show break dialog + lock on the next monitor poll.
@@ -22,7 +22,7 @@ $script:PendingBreakRequested = $false
 $script:PendingDisableForcedBreak = $false
 # Set when disable-break was written to state.json during commands exchange.
 $script:DisableForcedBreakDiskSaved = $false
-# Remote commands.txt "setUnlockQuotaEnabled [t|f]" — persist UnlockQuotaEnabled.
+# Remote commands.txt "set-break [t|f]" — persist UnlockQuotaEnabled.
 # $null = none pending; otherwise [bool] to apply on the next monitor poll.
 $script:PendingUnlockQuotaEnabled = $null
 # Remote commands.txt "download-config" — reload runtime config.json on next poll.
@@ -2722,7 +2722,7 @@ function New-RemoteCumulativeResetSpec {
         $mode = 'add'
         $parsed = ConvertFrom-RemoteCumulativeTimeText -Text $trimmed.Substring(1)
         if ($null -eq $parsed) {
-            throw ("Invalid reset +TIME '{0}' (use +HH:MM:SS or +seconds)." -f $trimmed)
+            throw ("Invalid reset-time +TIME '{0}' (use +HH:MM:SS or +seconds)." -f $trimmed)
         }
         $deltaSeconds = [double]$parsed
         $label = ('+{0}' -f (Format-RemoteCumulativeDuration -Seconds $deltaSeconds))
@@ -2732,7 +2732,7 @@ function New-RemoteCumulativeResetSpec {
         $mode = 'subtract'
         $parsed = ConvertFrom-RemoteCumulativeTimeText -Text $trimmed.Substring(1)
         if ($null -eq $parsed) {
-            throw ("Invalid reset -TIME '{0}' (use -HH:MM:SS or -seconds)." -f $trimmed)
+            throw ("Invalid reset-time -TIME '{0}' (use -HH:MM:SS or -seconds)." -f $trimmed)
         }
         $deltaSeconds = [double]$parsed
         $label = ('-{0}' -f (Format-RemoteCumulativeDuration -Seconds $deltaSeconds))
@@ -2742,7 +2742,7 @@ function New-RemoteCumulativeResetSpec {
         $mode = 'set'
         $parsed = ConvertFrom-RemoteCumulativeTimeText -Text $trimmed
         if ($null -eq $parsed) {
-            throw ("Invalid reset TIME '{0}' (use HH:MM:SS or seconds)." -f $trimmed)
+            throw ("Invalid reset-time TIME '{0}' (use HH:MM:SS or seconds)." -f $trimmed)
         }
         $deltaSeconds = [double]$parsed
         $label = Format-RemoteCumulativeDuration -Seconds $deltaSeconds
@@ -2846,7 +2846,7 @@ function Queue-RemoteCumulativeReset {
     }
     [void]$script:PendingCumulativeResets.Add($Spec)
     Write-ScpCommandsTrace -LogPath $TraceLogPath -Message (
-        "queue execute: reset mode={0} delta={1} tag={2}" -f `
+        "queue execute: reset-time mode={0} delta={1} tag={2}" -f `
             $Spec.Mode, $Spec.Label, $Spec.EventTag)
 }
 
@@ -2920,9 +2920,9 @@ function Apply-PendingCumulativeResets {
         }
         catch {
             Write-LoggerEvent -Level WARN -Message (
-                "Remote reset: day-log append failed: {0}" -f $_.Exception.Message)
+                "Remote reset-time: day-log append failed: {0}" -f $_.Exception.Message)
         }
-        Write-LoggerEvent ("Remote reset applied: {0}" -f $line)
+        Write-LoggerEvent ("Remote reset-time applied: {0}" -f $line)
     }
 
     return $State
@@ -3149,8 +3149,8 @@ function Invoke-ScpRuntimeConfigTransfer {
 function Invoke-ScpRemoteCommandsFile {
     <#
       Read LogDirectory\commands\commands.txt line by line, interpret/execute
-      supported commands (update, restart, hibernate, reset, break,
-      disable-break, setUnlockQuotaEnabled, upload-config, download-config),
+      supported commands (update, restart, hibernate, reset-time, break,
+      disable-break, set-break, upload-config, download-config),
       write a set -x style transcript, email the transcript, then delete the
       downloaded file.
       Returns: WantUpdate / WantRestart / WantHibernate / WantBreak /
@@ -3277,26 +3277,26 @@ function Invoke-ScpRemoteCommandsFile {
                             (Format-HibernateThresholdHhMm -Seconds $afterSeconds))
                 }
             }
-            'reset' {
+            'reset-time' {
                 $timeArg = ''
                 if ($args.Count -gt 0) {
                     $timeArg = [string]$args[0]
                 }
                 if ($args.Count -gt 1) {
                     Write-ScpCommandsTrace -LogPath $TraceLogPath -Level WARN -Message (
-                        "interpret line {0}: reset ignores extra args after TIME" -f $lineNo)
+                        "interpret line {0}: reset-time ignores extra args after TIME" -f $lineNo)
                 }
                 try {
                     $spec = New-RemoteCumulativeResetSpec -TimeArg $timeArg
                     $result.RanAny = $true
                     [void]$result.ResetSpecs.Add($spec)
                     Write-ScpCommandsTrace -LogPath $TraceLogPath -Message (
-                        "queue execute: reset {0}" -f $(
+                        "queue execute: reset-time {0}" -f $(
                             if ([string]::IsNullOrWhiteSpace($timeArg)) { '(to 0)' } else { $timeArg }))
                 }
                 catch {
                     Write-ScpCommandsTrace -LogPath $TraceLogPath -Level WARN -Message (
-                        "interpret line {0}: reset rejected: {1}" -f $lineNo, $_.Exception.Message)
+                        "interpret line {0}: reset-time rejected: {1}" -f $lineNo, $_.Exception.Message)
                 }
             }
             'break' {
@@ -3327,11 +3327,11 @@ function Invoke-ScpRemoteCommandsFile {
                         "commands.txt line {0}: verb=disable-break queued (WantDisableForcedBreak=true)" -f $lineNo)
                 }
             }
-            'setunlockquotaenabled' {
+            'set-break' {
                 $enabled = $true
                 if ($args.Count -gt 1) {
                     Write-ScpCommandsTrace -LogPath $TraceLogPath -Level WARN -Message (
-                        "interpret line {0}: setUnlockQuotaEnabled ignores extra args after t|f" -f $lineNo)
+                        "interpret line {0}: set-break ignores extra args after t|f" -f $lineNo)
                 }
                 if ($args.Count -ge 1) {
                     $argKey = ([string]$args[0]).Trim().ToLowerInvariant()
@@ -3340,7 +3340,7 @@ function Invoke-ScpRemoteCommandsFile {
                         'f' { $enabled = $false }
                         default {
                             Write-ScpCommandsTrace -LogPath $TraceLogPath -Level WARN -Message (
-                                "interpret line {0}: setUnlockQuotaEnabled rejected arg '{1}' (expected t|f)" -f `
+                                "interpret line {0}: set-break rejected arg '{1}' (expected t|f)" -f `
                                     $lineNo, $args[0])
                             continue
                         }
@@ -3348,7 +3348,7 @@ function Invoke-ScpRemoteCommandsFile {
                 }
                 if ($null -ne $result.UnlockQuotaEnabledValue) {
                     Write-ScpCommandsTrace -LogPath $TraceLogPath -Level WARN -Message (
-                        ("interpret line {0}: multiple setUnlockQuotaEnabled lines; " +
+                        ("interpret line {0}: multiple set-break lines; " +
                             "overwriting previous queued value ({1}) with {2}") -f `
                             $lineNo,
                         $(if ([bool]$result.UnlockQuotaEnabledValue) { 't' } else { 'f' }),
@@ -3357,10 +3357,10 @@ function Invoke-ScpRemoteCommandsFile {
                 $result.RanAny = $true
                 $result.UnlockQuotaEnabledValue = [bool]$enabled
                 Write-ScpCommandsTrace -LogPath $TraceLogPath -Message (
-                    "queue execute: setUnlockQuotaEnabled {0}" -f $(if ($enabled) { 't' } else { 'f' }))
+                    "queue execute: set-break {0}" -f $(if ($enabled) { 't' } else { 'f' }))
                 if (Get-Command Write-DebugLog -ErrorAction SilentlyContinue) {
                     Write-DebugLog -Source 'UnlockQuota' -Message (
-                        "commands.txt line {0}: verb=setUnlockQuotaEnabled queued ({1})" -f `
+                        "commands.txt line {0}: verb=set-break queued ({1})" -f `
                             $lineNo, $(if ($enabled) { 't' } else { 'f' }))
                 }
             }
@@ -3639,7 +3639,7 @@ function Invoke-ScpCommandsFileExchange {
         1) download ScpRemoteDirectory/commands.txt -> LogDirectory\commands\
            (missing remote file is OK; connect/banner -> throttled WARN)
         2) upload 0-byte LogDirectory\commands-empty\commands.txt to overwrite remote
-        3) read/interpret/execute lines (update, restart, reset, break); set -x style log
+        3) read/interpret/execute lines (update, restart, reset-time, break); set -x style log
         4) email the run log
         5) delete the downloaded commands.txt
         6) run deferred update and/or restart (may exit the process)
@@ -3973,7 +3973,7 @@ function Invoke-ScpCommandsFileExchange {
     }
 
     # Deferred actions (after remote clear + local delete).
-    # reset: queue for the monitor poll loop (applies to live $state before Write-State).
+    # reset-time: queue for the monitor poll loop (applies to live $state before Write-State).
     # Do not wrap List[object] in @(...): that throws ArgumentException under PS 5.1 StrictMode.
     $resetSpecsEnum = @()
     if ($null -ne $cmdResult.PSObject.Properties['ResetSpecs'] -and $null -ne $cmdResult.ResetSpecs) {
@@ -3995,7 +3995,7 @@ function Invoke-ScpCommandsFileExchange {
         }
         catch {
             Write-ScpCommandsTrace -LogPath $traceLogPath -Level WARN -Message (
-                "execute reset queue failed: {0}" -f $_.Exception.Message)
+                "execute reset-time queue failed: {0}" -f $_.Exception.Message)
         }
     }
 
@@ -4079,7 +4079,7 @@ function Invoke-ScpCommandsFileExchange {
         }
     }
 
-    # setUnlockQuotaEnabled: persist pending to state.json NOW (before update/restart),
+    # set-break: persist pending to state.json NOW (before update/restart),
     # then write config.json + clear pending on poll/startup.
     $setUnlockQuotaQueued = $false
     $setUnlockQuotaValue = $null
@@ -4096,18 +4096,18 @@ function Invoke-ScpCommandsFileExchange {
                     -Enabled ([bool]$setUnlockQuotaValue)
                 $setUnlockQuotaPersisted = $true
                 Write-ScpCommandsTrace -LogPath $traceLogPath -Message (
-                    "execute: setUnlockQuotaEnabled {0} persisted to state.json (pending config.json; survives update/restart)" -f `
+                    "execute: set-break {0} persisted to state.json (pending config.json; survives update/restart)" -f `
                         $(if ($setUnlockQuotaValue) { 't' } else { 'f' }))
             }
             catch {
                 Write-ScpCommandsTrace -LogPath $traceLogPath -Level WARN -Message (
-                    "execute: setUnlockQuotaEnabled state.json persist failed; will retry on poll: {0}" -f `
+                    "execute: set-break state.json persist failed; will retry on poll: {0}" -f `
                         $_.Exception.Message)
             }
         }
         else {
             Write-ScpCommandsTrace -LogPath $traceLogPath -Message (
-                "execute: setUnlockQuotaEnabled {0} queued for next monitor poll (Save-UnlockQuotaEnabledPendingToStateFile unavailable)" -f `
+                "execute: set-break {0} queued for next monitor poll (Save-UnlockQuotaEnabledPendingToStateFile unavailable)" -f `
                     $(if ($setUnlockQuotaValue) { 't' } else { 'f' }))
         }
         if (Get-Command Write-DebugLog -ErrorAction SilentlyContinue) {
@@ -4212,9 +4212,9 @@ function Invoke-ScpCommandsFileExchange {
             else { $false }))
         ('DisableBreakQueued: {0}' -f $disableBreakQueued)
         ('DisableBreakPersistedToState: {0}' -f $disableBreakPersisted)
-        ('SetUnlockQuotaEnabledQueued: {0}' -f $setUnlockQuotaQueued)
-        ('SetUnlockQuotaEnabledPersistedToState: {0}' -f $setUnlockQuotaPersisted)
-        ('SetUnlockQuotaEnabledValue: {0}' -f $(
+        ('SetBreakQueued: {0}' -f $setUnlockQuotaQueued)
+        ('SetBreakPersistedToState: {0}' -f $setUnlockQuotaPersisted)
+        ('SetBreakValue: {0}' -f $(
             if ($null -eq $setUnlockQuotaValue) { '(none)' }
             elseif ($setUnlockQuotaValue) { 't' }
             else { 'f' }))

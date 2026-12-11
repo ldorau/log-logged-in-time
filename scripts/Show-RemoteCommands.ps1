@@ -27,22 +27,22 @@ $commands = @(
         Description = 'Restart the LoginTimeLogger scheduled task (release mutex, delayed Start-ScheduledTask, exit). Runs after remote clear / email when queued with other commands; if update also runs and publishes, that restart covers it.'
     }
     [pscustomobject]@{
-        Command     = 'reset'
+        Command     = 'reset-time'
         Arguments   = '(none)'
         Description = 'Set today''s cumulative unlocked time (state.json UnlockedSecondsToday) to 0. Writes a CUMULATIVE_RESET line to the unlocked-time day log. Same semantics as Reset-CumulativeTime.ps1 with no TIME.'
     }
     [pscustomobject]@{
-        Command     = 'reset'
+        Command     = 'reset-time'
         Arguments   = 'TIME'
         Description = 'Set today''s cumulative unlocked time to TIME. TIME is HH:MM:SS (hours may exceed 24) or whole seconds (e.g. 01:30:00 or 5400). Logs CUMULATIVE_SET (or CUMULATIVE_RESET if TIME is 0).'
     }
     [pscustomobject]@{
-        Command     = 'reset'
+        Command     = 'reset-time'
         Arguments   = '+TIME'
         Description = 'Add TIME to today''s cumulative unlocked time. TIME is HH:MM:SS or whole seconds (e.g. +00:15:00 or +600). Logs CUMULATIVE_ADD.'
     }
     [pscustomobject]@{
-        Command     = 'reset'
+        Command     = 'reset-time'
         Arguments   = '-TIME'
         Description = 'Subtract TIME from today''s cumulative unlocked time (floored at 0). TIME is HH:MM:SS or whole seconds (e.g. -00:10:00 or -600). Logs CUMULATIVE_DEC.'
     }
@@ -57,7 +57,7 @@ $commands = @(
         Description = 'Disable the hourly forced rest (Twoje oczy unlock-quota + minimum 5 min of actual locked screen time) for the current calendar day only. Persisted immediately to state.json (ForcedBreakDisabledDate) so it survives update/restart in the same commands.txt batch. Cleared automatically at midnight / next day rollover so forced breaks resume without another command. Cancels any in-progress minimum-break lock window.'
     }
     [pscustomobject]@{
-        Command     = 'setUnlockQuotaEnabled'
+        Command     = 'set-break'
         Arguments   = '[t|f]'
         Description = 'Persist UnlockQuotaEnabled in the installed runtime config.json and apply it live (no restart). Omitting the argument defaults to t (true). f turns off hourly Twoje-oczy forced locks until set to t again (also cancels any in-progress minimum-break window). Pending value is written to state.json immediately so update/restart in the same commands.txt batch cannot drop it; cleared from state.json after config.json is updated. Unlike disable-break, the config setting itself survives day rollover.'
     }
@@ -100,18 +100,18 @@ foreach ($c in $commands) {
 Write-Host 'Examples (remote commands.txt content):' -ForegroundColor Cyan
 Write-Host '  update'
 Write-Host '  restart'
-Write-Host '  reset'
-Write-Host '  reset 01:30:00'
-Write-Host '  reset +00:15:00'
-Write-Host '  reset -00:10:00'
+Write-Host '  reset-time'
+Write-Host '  reset-time 01:30:00'
+Write-Host '  reset-time +00:15:00'
+Write-Host '  reset-time -00:10:00'
 Write-Host '  break'
 Write-Host '  disable-break'
-Write-Host '  setUnlockQuotaEnabled'
-Write-Host '  setUnlockQuotaEnabled f'
-Write-Host '  setUnlockQuotaEnabled t'
+Write-Host '  set-break'
+Write-Host '  set-break f'
+Write-Host '  set-break t'
 Write-Host '  upload-config'
 Write-Host '  download-config'
 Write-Host '  hibernate'
 Write-Host '  hibernate 04:00'
 Write-Host '  update'
-Write-Host '  reset 0'
+Write-Host '  reset-time 0'
