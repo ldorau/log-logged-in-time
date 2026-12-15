@@ -40,6 +40,7 @@ Add-Type -AssemblyName System.Windows.Forms
 if (-not ('LoginTimeLockSignalWatch' -as [type])) {
     Add-Type -ReferencedAssemblies @('System.Windows.Forms', 'System.Drawing') -Language CSharp -TypeDefinition @'
 using System;
+using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -64,18 +65,92 @@ public static class LoginTimeLockSignalWatch
     private static Form s_form;
     private static System.Windows.Forms.Timer s_timer;
     private static SessionSwitchEventHandler s_sessionHandler;
+    private static bool s_initialized;
+    private static int s_probeDisagreeTicks;
+
+    private const uint DESKTOP_SWITCHDESKTOP = 0x0100;
+    private const string ProbeReasonPrefix = "Probe";
 
     private delegate bool ConsoleCtrlDelegate(uint ctrlType);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool SetConsoleCtrlHandler(ConsoleCtrlDelegate handler, bool add);
 
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool CloseDesktop(IntPtr hDesktop);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    /// <summary>
+    /// Live lock probe from inside the user session: true when the input desktop
+    /// is not accessible (Winlogon/secure desktop) or the foreground window
+    /// belongs to LockApp/LogonUI; false when the Default desktop has a normal
+    /// foreground window; null when unknown. SessionSwitch events carry no
+    /// initial state, so this is needed when the watcher (re)starts while locked.
+    /// </summary>
+    public static bool? ProbeLocked()
+    {
+        try
+        {
+            IntPtr desktop = OpenInputDesktop(0, false, DESKTOP_SWITCHDESKTOP);
+            if (desktop == IntPtr.Zero)
+            {
+                return true;
+            }
+            CloseDesktop(desktop);
+
+            IntPtr fg = GetForegroundWindow();
+            if (fg == IntPtr.Zero)
+            {
+                return null;
+            }
+            uint pid;
+            GetWindowThreadProcessId(fg, out pid);
+            if (pid == 0)
+            {
+                return null;
+            }
+            string name;
+            using (Process p = Process.GetProcessById((int)pid))
+            {
+                name = p.ProcessName ?? string.Empty;
+            }
+            if (string.Equals(name, "LockApp", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(name, "LogonUI", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+            return false;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public static void Run(string path, string targetUsername, int heartbeatMs)
     {
         s_path = path;
         s_target = targetUsername ?? string.Empty;
-        s_locked = false;
-        s_reason = "Start";
+        s_probeDisagreeTicks = 0;
+        if (!s_initialized)
+        {
+            bool? probe = ProbeLocked();
+            s_locked = (probe == true);
+            s_reason = s_locked ? (ProbeReasonPrefix + ":StartLocked") : "Start";
+            s_initialized = true;
+        }
+        else
+        {
+            s_reason = "Restart:" + s_reason;
+        }
 
         // Task Scheduler often delivers CTRL_CLOSE / CTRL_C (exit 0xC000013A). Swallow those.
         s_ctrlHandler = OnConsoleCtrl;
@@ -175,6 +250,29 @@ public static class LoginTimeLockSignalWatch
     {
         lock (Sync)
         {
+            // Correct a wrong state only after two consecutive probes disagree
+            // (a UAC secure desktop briefly looks locked). A probe may set
+            // locked at any time, but only clear a lock that a probe set;
+            // real locks are cleared by the SessionUnlock event.
+            bool? probe = ProbeLocked();
+            bool probeOwnsLock = s_reason.IndexOf(ProbeReasonPrefix, StringComparison.Ordinal) >= 0;
+            bool disagrees =
+                (!s_locked && probe == true) ||
+                (s_locked && probeOwnsLock && probe == false);
+            if (disagrees)
+            {
+                s_probeDisagreeTicks++;
+                if (s_probeDisagreeTicks >= 2)
+                {
+                    s_locked = (probe == true);
+                    s_reason = ProbeReasonPrefix + (s_locked ? ":Locked" : ":Unlocked");
+                    s_probeDisagreeTicks = 0;
+                }
+            }
+            else
+            {
+                s_probeDisagreeTicks = 0;
+            }
             WriteSignal();
         }
     }
