@@ -57,6 +57,11 @@ $commands = @(
         Description = 'Disable the hourly forced rest (Twoje oczy unlock-quota + minimum 5 min of actual locked screen time) for the current calendar day only. Persisted immediately to state.json (ForcedBreakDisabledDate) so it survives update/restart in the same commands.txt batch. Cleared automatically at midnight / next day rollover so forced breaks resume without another command. Cancels any in-progress minimum-break lock window.'
     }
     [pscustomobject]@{
+        Command     = 'enable-break'
+        Arguments   = '(none)'
+        Description = 'Undo disable-break (remote or automatic, e.g. minecraft) for the current day: clears ForcedBreakDisabledDate in state.json immediately (survives update/restart in the same batch) and logs ENABLE_FORCED_BREAK. The next hourly forced break comes at the next UnlockQuotaMinutes boundary of unlocked time (missed boundaries do not fire at once). Has no effect while set-break f (UnlockQuotaEnabled=false) is in force. If both enable-break and disable-break are in one commands.txt, the later line wins.'
+    }
+    [pscustomobject]@{
         Command     = 'set-break'
         Arguments   = '[t|f]'
         Description = 'Persist UnlockQuotaEnabled in the installed runtime config.json and apply it live (no restart). Omitting the argument defaults to t (true). f turns off hourly Twoje-oczy forced locks until set to t again (also cancels any in-progress minimum-break window). Pending value is written to state.json immediately so update/restart in the same commands.txt batch cannot drop it; cleared from state.json after config.json is updated. Unlike disable-break, the config setting itself survives day rollover.'
@@ -106,6 +111,7 @@ Write-Host '  reset-time +00:15:00'
 Write-Host '  reset-time -00:10:00'
 Write-Host '  break'
 Write-Host '  disable-break'
+Write-Host '  enable-break'
 Write-Host '  set-break'
 Write-Host '  set-break f'
 Write-Host '  set-break t'

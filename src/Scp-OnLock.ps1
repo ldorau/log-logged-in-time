@@ -22,6 +22,9 @@ $script:PendingBreakRequested = $false
 $script:PendingDisableForcedBreak = $false
 # Set when disable-break was written to state.json during commands exchange.
 $script:DisableForcedBreakDiskSaved = $false
+# Remote commands.txt "enable-break" — undo today's disable-break.
+$script:PendingEnableForcedBreak = $false
+$script:EnableForcedBreakDiskSaved = $false
 # Remote commands.txt "set-break [t|f]" — persist UnlockQuotaEnabled.
 # $null = none pending; otherwise [bool] to apply on the next monitor poll.
 $script:PendingUnlockQuotaEnabled = $null
@@ -3150,11 +3153,11 @@ function Invoke-ScpRemoteCommandsFile {
     <#
       Read LogDirectory\commands\commands.txt line by line, interpret/execute
       supported commands (update, restart, hibernate, reset-time, break,
-      disable-break, set-break, upload-config, download-config),
+      disable-break, enable-break, set-break, upload-config, download-config),
       write a set -x style transcript, email the transcript, then delete the
       downloaded file.
       Returns: WantUpdate / WantRestart / WantHibernate / WantBreak /
-      WantDisableForcedBreak / UnlockQuotaEnabledValue / ResetSpecs /
+      WantDisableForcedBreak / WantEnableForcedBreak / UnlockQuotaEnabledValue / ResetSpecs /
       ConfigTransfers (terminating actions deferred until after remote
       empty-PUT and email).
     #>
@@ -3172,6 +3175,7 @@ function Invoke-ScpRemoteCommandsFile {
         HibernateAfterSeconds   = $null
         WantBreak               = $false
         WantDisableForcedBreak  = $false
+        WantEnableForcedBreak   = $false
         UnlockQuotaEnabledValue = $null
         ResetSpecs              = New-Object System.Collections.ArrayList
         ConfigTransfers         = New-Object System.Collections.ArrayList
@@ -3320,12 +3324,24 @@ function Invoke-ScpRemoteCommandsFile {
                 }
                 $result.RanAny = $true
                 $result.WantDisableForcedBreak = $true
+                $result.WantEnableForcedBreak = $false
                 Write-ScpCommandsTrace -LogPath $TraceLogPath -Message (
                     'queue execute: disable-break (skip hourly forced rest for today)')
                 if (Get-Command Write-DebugLog -ErrorAction SilentlyContinue) {
                     Write-DebugLog -Source 'UnlockQuota' -Message (
                         "commands.txt line {0}: verb=disable-break queued (WantDisableForcedBreak=true)" -f $lineNo)
                 }
+            }
+            'enable-break' {
+                if ($args.Count -gt 0) {
+                    Write-ScpCommandsTrace -LogPath $TraceLogPath -Level WARN -Message (
+                        "interpret line {0}: enable-break ignores args (expected none)" -f $lineNo)
+                }
+                $result.RanAny = $true
+                $result.WantEnableForcedBreak = $true
+                $result.WantDisableForcedBreak = $false
+                Write-ScpCommandsTrace -LogPath $TraceLogPath -Message (
+                    'queue execute: enable-break (undo disable-break for today)')
             }
             'set-break' {
                 $enabled = $true
@@ -3929,6 +3945,7 @@ function Invoke-ScpCommandsFileExchange {
         HibernateAfterSeconds   = $null
         WantBreak               = $false
         WantDisableForcedBreak  = $false
+        WantEnableForcedBreak   = $false
         UnlockQuotaEnabledValue = $null
         ResetSpecs              = New-Object System.Collections.ArrayList
         ConfigTransfers         = New-Object System.Collections.ArrayList
@@ -4050,6 +4067,7 @@ function Invoke-ScpCommandsFileExchange {
     if ($null -ne $cmdResult.PSObject.Properties['WantDisableForcedBreak'] -and
         [bool]$cmdResult.WantDisableForcedBreak) {
         $script:PendingDisableForcedBreak = $true
+        $script:PendingEnableForcedBreak = $false
         $disableBreakQueued = $true
         if (Get-Command Save-DisableForcedBreakToStateFile -ErrorAction SilentlyContinue) {
             try {
@@ -4076,6 +4094,35 @@ function Invoke-ScpCommandsFileExchange {
         if (Get-Command Write-DebugLog -ErrorAction SilentlyContinue) {
             Write-DebugLog -Source 'UnlockQuota' -Message (
                 "PendingDisableForcedBreak=true; diskPersisted={0}" -f $disableBreakPersisted)
+        }
+    }
+
+    # enable-break: clear ForcedBreakDisabledDate in state.json NOW (survives
+    # update/restart), then sync live $state on poll.
+    $enableBreakQueued = $false
+    $enableBreakPersisted = $false
+    if ($null -ne $cmdResult.PSObject.Properties['WantEnableForcedBreak'] -and
+        [bool]$cmdResult.WantEnableForcedBreak) {
+        $script:PendingEnableForcedBreak = $true
+        $script:PendingDisableForcedBreak = $false
+        $enableBreakQueued = $true
+        if (Get-Command Save-EnableForcedBreakToStateFile -ErrorAction SilentlyContinue) {
+            try {
+                $null = Save-EnableForcedBreakToStateFile -Config $Config
+                $enableBreakPersisted = $true
+                Write-ScpCommandsTrace -LogPath $traceLogPath -Message (
+                    'execute: enable-break persisted to state.json (forced breaks resume at the next quota boundary)')
+            }
+            catch {
+                $script:EnableForcedBreakDiskSaved = $false
+                Write-ScpCommandsTrace -LogPath $traceLogPath -Level WARN -Message (
+                    "execute: enable-break state.json persist failed; will retry on poll: {0}" -f `
+                        $_.Exception.Message)
+            }
+        }
+        else {
+            Write-ScpCommandsTrace -LogPath $traceLogPath -Message (
+                'execute: enable-break queued for next monitor poll (Save-EnableForcedBreakToStateFile unavailable)')
         }
     }
 
@@ -4212,6 +4259,8 @@ function Invoke-ScpCommandsFileExchange {
             else { $false }))
         ('DisableBreakQueued: {0}' -f $disableBreakQueued)
         ('DisableBreakPersistedToState: {0}' -f $disableBreakPersisted)
+        ('EnableBreakQueued: {0}' -f $enableBreakQueued)
+        ('EnableBreakPersistedToState: {0}' -f $enableBreakPersisted)
         ('SetBreakQueued: {0}' -f $setUnlockQuotaQueued)
         ('SetBreakPersistedToState: {0}' -f $setUnlockQuotaPersisted)
         ('SetBreakValue: {0}' -f $(

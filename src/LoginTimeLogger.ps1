@@ -26,6 +26,9 @@ $script:PendingDisableForcedBreak = $false
 # True when disable-break was already written to state.json during commands exchange
 # (so Apply-PendingDisableForcedBreak only syncs live $state and skips a second day-log line).
 $script:DisableForcedBreakDiskSaved = $false
+# Remote "enable-break" — undo today's disable-break on next poll.
+$script:PendingEnableForcedBreak = $false
+$script:EnableForcedBreakDiskSaved = $false
 # Remote "set-break [t|f]" — persist UnlockQuotaEnabled ($null = none).
 $script:PendingUnlockQuotaEnabled = $null
 # Remote "download-config" — reload runtime config.json on next poll.
@@ -1628,6 +1631,116 @@ function Apply-PendingDisableForcedBreak {
     Write-DebugLog -Source 'UnlockQuota' -Message (
         "disable-break applied to live state; ForcedBreakDisabledDate={0}; diskSaved={1}" -f `
             $Today, $diskSaved)
+    return $State
+}
+
+function Get-EnableForcedBreakStateFields {
+    <#
+      Fields that undo disable-break: clear ForcedBreakDisabledDate and move
+      LastUnlockQuotaBucket to the current bucket, so the next forced break
+      comes at the next UnlockQuotaMinutes boundary instead of immediately
+      (buckets were not advanced while disabled).
+    #>
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)]$Config
+    )
+
+    $bucket = [int]$State.LastUnlockQuotaBucket
+    $quotaMinutes = 0
+    try { $quotaMinutes = [int]$Config.UnlockQuotaMinutes } catch { $quotaMinutes = 0 }
+    if ($quotaMinutes -gt 0) {
+        $bucket = [Math]::Max($bucket, [int][Math]::Floor(
+                [double]$State.UnlockedSecondsToday / [double]($quotaMinutes * 60)))
+    }
+    return @{
+        ForcedBreakDisabledDate = ''
+        LastUnlockQuotaBucket   = $bucket
+    }
+}
+
+function Write-EnableForcedBreakLogLine {
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)][string]$DailyLogPath,
+        [Parameter(Mandatory)][string]$WasDisabledDate
+    )
+
+    $line = '{0:yyyy-MM-dd HH:mm:ss} | ENABLE_FORCED_BREAK | cumulative_today={1} | was_disabled_for={2}' -f `
+        (Get-Date), (Format-Duration $State.UnlockedSecondsToday), $WasDisabledDate
+    try { Write-DailyLogLine -Path $DailyLogPath -Line $line } catch { }
+    Write-LoggerEvent ("Forced hourly break re-enabled (remote enable-break; was disabled for {0})." -f `
+            $WasDisabledDate)
+}
+
+function Save-EnableForcedBreakToStateFile {
+    <#
+      Persist remote "enable-break" into state.json immediately (before update/
+      restart can wipe in-memory PendingEnableForcedBreak). Returns $true when
+      state.json was written.
+    #>
+    param([Parameter(Mandatory)]$Config)
+
+    $logDir = ''
+    try { $logDir = [string]$Config.LogDirectory } catch { $logDir = '' }
+    if ([string]::IsNullOrWhiteSpace($logDir)) {
+        throw 'LogDirectory missing; cannot persist enable-break to state.json.'
+    }
+
+    $statePath = Get-StatePath -LogDirectory $logDir
+    $quotaMinutes = 60
+    try {
+        if ($null -ne $Config.UnlockQuotaMinutes -and [int]$Config.UnlockQuotaMinutes -ge 1) {
+            $quotaMinutes = [int]$Config.UnlockQuotaMinutes
+        }
+    }
+    catch { $quotaMinutes = 60 }
+
+    $state = ConvertTo-LoggerStateObject `
+        -State (Read-State -Path $statePath -UnlockQuotaMinutes $quotaMinutes) `
+        -UnlockQuotaMinutes $quotaMinutes
+    $wasDisabled = [string]$state.ForcedBreakDisabledDate
+
+    $state = New-LoggerStateFrom -State $state -Set (Get-EnableForcedBreakStateFields -State $state -Config $Config)
+    Write-State -Path $statePath -State $state
+    $script:EnableForcedBreakDiskSaved = $true
+
+    if (-not [string]::IsNullOrWhiteSpace($wasDisabled)) {
+        $dailyPath = Get-DailyLogPath -LogDirectory $logDir -Date (Get-Date)
+        Write-EnableForcedBreakLogLine -State $state -DailyLogPath $dailyPath -WasDisabledDate $wasDisabled
+    }
+    else {
+        Write-LoggerEvent 'Forced hourly break was not disabled; enable-break changed nothing.'
+    }
+    return $true
+}
+
+function Apply-PendingEnableForcedBreak {
+    <#
+      Remote commands.txt "enable-break": sync live $state (undo disable-break).
+    #>
+    param(
+        [Parameter(Mandatory)]$State,
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$DailyLogPath
+    )
+
+    $pending = $false
+    try { $pending = [bool]$script:PendingEnableForcedBreak } catch { $pending = $false }
+    if (-not $pending) {
+        return $State
+    }
+    $script:PendingEnableForcedBreak = $false
+
+    $diskSaved = $false
+    try { $diskSaved = [bool]$script:EnableForcedBreakDiskSaved } catch { $diskSaved = $false }
+    $script:EnableForcedBreakDiskSaved = $false
+
+    $wasDisabled = [string]$State.ForcedBreakDisabledDate
+    $State = New-LoggerStateFrom -State $State -Set (Get-EnableForcedBreakStateFields -State $State -Config $Config)
+    if (-not $diskSaved -and -not [string]::IsNullOrWhiteSpace($wasDisabled)) {
+        Write-EnableForcedBreakLogLine -State $State -DailyLogPath $DailyLogPath -WasDisabledDate $wasDisabled
+    }
     return $State
 }
 
@@ -3535,6 +3648,23 @@ while ($true) {
             catch {
                 $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpCommands' -Context (
                     'Apply-PendingDisableForcedBreak failed')
+            }
+        }
+
+        # Remote commands.txt "enable-break" — undo today's disable-break.
+        $enableBreakPending = $false
+        try { $enableBreakPending = [bool]$script:PendingEnableForcedBreak } catch { $enableBreakPending = $false }
+        if ($enableBreakPending) {
+            try {
+                $state = Apply-PendingEnableForcedBreak `
+                    -State $state `
+                    -Config $config `
+                    -DailyLogPath $dailyPath
+                Write-State -Path $statePath -State $state
+            }
+            catch {
+                $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpCommands' -Context (
+                    'Apply-PendingEnableForcedBreak failed')
             }
         }
 
