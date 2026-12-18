@@ -751,9 +751,11 @@ function ConvertTo-LoggerStateObject {
     $commitSha = [string](Get-OptionalPropertyValue -InputObject $State -Name 'InstalledCommitSha')
     $disabledDate = [string](Get-OptionalPropertyValue -InputObject $State -Name 'ForcedBreakDisabledDate')
     # Auto-expire disable-break on a new calendar day (state.Date already rolled).
+    # Keep it when it is dated today even if state.Date is still an older day.
     if (-not [string]::IsNullOrWhiteSpace($disabledDate) -and
         -not [string]::IsNullOrWhiteSpace($date) -and
-        $disabledDate -ne $date) {
+        $disabledDate -ne $date -and
+        $disabledDate -ne (Get-Date).ToString('yyyy-MM-dd')) {
         $disabledDate = ''
     }
     $breakRemain = 0.0
@@ -3226,21 +3228,30 @@ while ($true) {
                 Write-DayRollover -Config $config -State $state -EndedDate $state.Date
             }
             # Reset day counters; keep session/lock tracking and in-progress min-break.
-            # ForcedBreakDisabledDate is day-scoped (cleared). LastUnlocked stays so we
-            # do not invent a lock->unlock transition at midnight.
+            # ForcedBreakDisabledDate is day-scoped (cleared unless it is already
+            # dated today). LastUnlocked stays so we do not invent a lock->unlock
+            # transition at midnight.
             $pendingUqRoll = $null
             try { $pendingUqRoll = $state.PendingUnlockQuotaEnabled } catch { $pendingUqRoll = $null }
+            $disabledRoll = ''
+            if ([string]$state.ForcedBreakDisabledDate -eq $today) {
+                $disabledRoll = $today
+            }
             # Day-scoped: drop scheduled hibernate (threshold is vs today's cumulative).
             $script:PendingHibernateAfterSeconds = $null
             $state = New-LoggerStateFrom -State $state -Set @{
                 Date                         = $today
                 UnlockedSecondsToday         = 0
                 LastUnlockQuotaBucket        = 0
-                ForcedBreakDisabledDate      = ''
+                ForcedBreakDisabledDate      = $disabledRoll
                 PendingUnlockQuotaEnabled    = $pendingUqRoll
                 PendingHibernateAfterSeconds = $null
                 PendingHibernateWarnShown    = $false
             }
+            # Persist the rollover now: the commands exchange later in this poll
+            # edits state.json directly (disable-break, hibernate HH:MM, ...) and
+            # an update/restart may follow before the next Write-State.
+            Write-State -Path $statePath -State $state
         }
 
         $wallElapsed = ($nowUtc - $lastPollUtc).TotalSeconds
