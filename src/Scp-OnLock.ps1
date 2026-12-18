@@ -4301,6 +4301,34 @@ function Invoke-ScpCommandsFileExchange {
             'email: deferred until after update (to include git log -1 --oneline)')
     }
 
+    # update may restart the monitor (exit) before the hibernate block below runs:
+    # persist the hibernate request first so the restarted monitor applies it on
+    # poll (immediate hibernate = threshold 0, i.e. already met).
+    $wantHibernateEarly = $false
+    try { $wantHibernateEarly = [bool]$cmdResult.WantHibernate } catch { $wantHibernateEarly = $false }
+    if ($wantHibernateEarly -and [bool]$cmdResult.WantUpdate -and [bool]$Config.UpdateEnabled -and
+        (Get-Command Save-PendingHibernateAfterToStateFile -ErrorAction SilentlyContinue)) {
+        $hibEarlySeconds = 0.0
+        try {
+            if ($null -ne $cmdResult.HibernateAfterSeconds) {
+                $hibEarlySeconds = [double]$cmdResult.HibernateAfterSeconds
+            }
+        }
+        catch { $hibEarlySeconds = 0.0 }
+        try {
+            $null = Save-PendingHibernateAfterToStateFile -Config $Config -AfterSeconds $hibEarlySeconds
+            Write-ScpCommandsTrace -LogPath $traceLogPath -Message (
+                ("execute: hibernate (cumulative_today >= {0}) persisted to state.json " +
+                    "before update (applied on poll if update restarts)") -f `
+                    (Format-HibernateThresholdHhMm -Seconds $hibEarlySeconds))
+        }
+        catch {
+            Write-ScpCommandsTrace -LogPath $traceLogPath -Level WARN -Message (
+                "execute: hibernate state.json persist before update failed: {0}" -f `
+                    $_.Exception.Message)
+        }
+    }
+
     $ctx = Resolve-ScpCommandsInstallContext -Config $Config
     if ($cmdResult.WantUpdate) {
         Write-ScpCommandsTrace -LogPath $traceLogPath -Message 'execute: update'
