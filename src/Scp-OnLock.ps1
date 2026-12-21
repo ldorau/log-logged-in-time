@@ -3697,7 +3697,9 @@ function Invoke-HibernateDisableUnlocking {
             }
         }
     }
-    if (Get-Command Write-LoggerEvent -ErrorAction SilentlyContinue) {
+    # Hibernate retries call this every poll; log only a change or a failure.
+    if ((-not [bool]$unl.Ok -or [bool]$unl.Changed) -and
+        (Get-Command Write-LoggerEvent -ErrorAction SilentlyContinue)) {
         Write-LoggerEvent -Level $(if ([bool]$unl.Ok) { 'INFO' } else { 'WARN' }) -Message $summary
     }
     return @{ Ok = [bool]$unl.Ok; Date = $day; Summary = $summary }
