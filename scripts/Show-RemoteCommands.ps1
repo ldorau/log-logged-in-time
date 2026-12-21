@@ -67,6 +67,16 @@ $commands = @(
         Description = 'Persist UnlockQuotaEnabled in the installed runtime config.json and apply it live (no restart). Omitting the argument defaults to t (true). f turns off hourly Twoje-oczy forced locks until set to t again (also cancels any in-progress minimum-break window). Pending value is written to state.json immediately so update/restart in the same commands.txt batch cannot drop it; cleared from state.json after config.json is updated. Unlike disable-break, the config setting itself survives day rollover.'
     }
     [pscustomobject]@{
+        Command     = 'disable-unlocking'
+        Arguments   = '(none)'
+        Description = 'Disable the TargetUsername local Windows account so the target user cannot unlock a locked screen (password, PIN or Windows Hello) or sign in; programs already running in the session keep running, and an unlocked session is not locked by this command. Applied immediately during the commands exchange (before update/restart) for the current calendar day only, like disable-break: the day is saved to state.json (UnlockingDisabledDate) and the monitor re-enables the account automatically on its first poll of a later day (also after a reboot or resume from hibernate into a new day; logs UNLOCKING_ENABLED with reason=day_rollover). Logs UNLOCKING_DISABLED with until_date=. Refused for exempt accounts (ldorau / GER\ldorau), members of Administrators and domain accounts.'
+    }
+    [pscustomobject]@{
+        Command     = 'enable-unlocking'
+        Arguments   = '(none)'
+        Description = 'Re-enable the TargetUsername local Windows account now (undo today''s disable-unlocking) so the target user can unlock the screen and sign in again; clears UnlockingDisabledDate in state.json. Locally (as administrator on the monitored computer) scripts\Enable-Unlocking.ps1 does the same. Logs UNLOCKING_ENABLED. If both disable-unlocking and enable-unlocking are in one commands.txt, the later line wins.'
+    }
+    [pscustomobject]@{
         Command     = 'upload-config'
         Arguments   = '(none)'
         Description = 'Upload the installed runtime config.json (AdministratorProfile\LoginTimeLogger\config.json) to ScpRemoteDirectory/config.json on the SCP host so it can be inspected or edited remotely.'
@@ -79,12 +89,12 @@ $commands = @(
     [pscustomobject]@{
         Command     = 'hibernate'
         Arguments   = '(none)'
-        Description = 'Hibernate the local computer immediately (shutdown.exe /h) after the commands exchange finishes (remote clear + email). Requires hibernation to be enabled. When queued with restart, hibernate takes precedence (restart is skipped unless hibernate fails). Never runs when the current or TargetUsername account is ldorau or GER\ldorau.'
+        Description = 'Hibernate the local computer immediately (shutdown.exe /h) after the commands exchange finishes (remote clear + email). Requires hibernation to be enabled. When queued with restart, hibernate takes precedence (restart is skipped unless hibernate fails). Just before shutdown /h it also runs disable-unlocking for the current day (UNLOCKING_DISABLED ... reason=hibernate), so after resume the target user cannot unlock until the next day or enable-unlocking; a refused/failed disable never prevents the hibernate. Never runs when the current or TargetUsername account is ldorau or GER\ldorau.'
     }
     [pscustomobject]@{
         Command     = 'hibernate'
         Arguments   = 'HH:MM'
-        Description = 'Schedule hibernate when today''s cumulative unlocked time (UnlockedSecondsToday) reaches HH:MM (hours may exceed 24, e.g. 04:00 or 10:30). Persisted to state.json so it survives update/restart; cleared at day rollover. When within five minutes of unlocked time of the threshold, shows a topmost dialog ("UWAGA: za MM:SS minut:sekund komputer zostanie zahibernowany !!!") with the real remaining unlocked time and OK to dismiss. If cumulative is already >= HH:MM when the command runs, hibernates immediately (no warning). A later hibernate with no argument hibernates now and clears any schedule. Never hibernates when the current or TargetUsername account is ldorau or GER\ldorau.'
+        Description = 'Schedule hibernate when today''s cumulative unlocked time (UnlockedSecondsToday) reaches HH:MM (hours may exceed 24, e.g. 04:00 or 10:30). Persisted to state.json so it survives update/restart; cleared at day rollover. When within five minutes of unlocked time of the threshold, shows a topmost dialog ("UWAGA: za MM:SS minut:sekund komputer zostanie zahibernowany !!!") with the real remaining unlocked time and OK to dismiss. If cumulative is already >= HH:MM when the command runs, hibernates immediately (no warning). A later hibernate with no argument hibernates now and clears any schedule. When the threshold is reached, disable-unlocking for the current day runs just before shutdown /h (same as hibernate with no argument). Never hibernates when the current or TargetUsername account is ldorau or GER\ldorau.'
     }
 )
 
@@ -115,6 +125,8 @@ Write-Host '  enable-break'
 Write-Host '  set-break'
 Write-Host '  set-break f'
 Write-Host '  set-break t'
+Write-Host '  disable-unlocking'
+Write-Host '  enable-unlocking'
 Write-Host '  upload-config'
 Write-Host '  download-config'
 Write-Host '  hibernate'

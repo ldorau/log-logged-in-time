@@ -219,6 +219,8 @@ try {
     catch { }
 
     $unlockQuotaMinutes = 60
+    # PowerShell names are case-insensitive: $logDirectory below IS the parameter.
+    $logDirectoryOverride = $LogDirectory
     $logDirectory = Join-Path $administratorProfile 'LoginTimeLogs'
     if (Test-Path -LiteralPath $resolvedConfigPath) {
         $raw = Get-Content -LiteralPath $resolvedConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -243,8 +245,8 @@ try {
         }
     }
 
-    if (-not [string]::IsNullOrWhiteSpace($LogDirectory)) {
-        $logDirectory = $LogDirectory
+    if (-not [string]::IsNullOrWhiteSpace($logDirectoryOverride)) {
+        $logDirectory = $logDirectoryOverride
     }
 
     $statePath = Join-Path $logDirectory 'state.json'
@@ -319,6 +321,7 @@ try {
     $pendingHibernateAfterSeconds = $null
     $pendingHibernateWarnShown = $false
     $forcedBreakPostponedUntilUtc = $null
+    $unlockingDisabledDate = ''
     if (Test-Path -LiteralPath $statePath) {
         try {
             $existing = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -379,6 +382,8 @@ try {
             if ($null -ne $postponedRaw -and -not [string]::IsNullOrWhiteSpace([string]$postponedRaw)) {
                 $forcedBreakPostponedUntilUtc = [string]$postponedRaw
             }
+            $unlockingDisabledDate = [string](Get-OptionalPropertyValue -InputObject $existing `
+                    -Name 'UnlockingDisabledDate')
         }
         catch {
             Write-Host ("WARNING: could not parse existing state.json; treating previous as 0. {0}" -f `
@@ -423,6 +428,7 @@ try {
         PendingHibernateAfterSeconds = $pendingHibernateAfterSeconds
         PendingHibernateWarnShown    = [bool]$pendingHibernateWarnShown
         ForcedBreakPostponedUntilUtc = $forcedBreakPostponedUntilUtc
+        UnlockingDisabledDate        = [string]$unlockingDisabledDate
     }
 
     Write-StateFileAtomic -Path $statePath -State $newState

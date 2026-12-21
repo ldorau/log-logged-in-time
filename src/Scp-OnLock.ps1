@@ -3153,7 +3153,8 @@ function Invoke-ScpRemoteCommandsFile {
     <#
       Read LogDirectory\commands\commands.txt line by line, interpret/execute
       supported commands (update, restart, hibernate, reset-time, break,
-      disable-break, enable-break, set-break, upload-config, download-config),
+      disable-break, enable-break, set-break, disable-unlocking,
+      enable-unlocking, upload-config, download-config),
       write a set -x style transcript, email the transcript, then delete the
       downloaded file.
       Returns: WantUpdate / WantRestart / WantHibernate / WantBreak /
@@ -3177,6 +3178,8 @@ function Invoke-ScpRemoteCommandsFile {
         WantDisableForcedBreak  = $false
         WantEnableForcedBreak   = $false
         UnlockQuotaEnabledValue = $null
+        # $null = no change; $false = disable-unlocking; $true = enable-unlocking.
+        UnlockingEnabledValue   = $null
         ResetSpecs              = New-Object System.Collections.ArrayList
         ConfigTransfers         = New-Object System.Collections.ArrayList
         RanAny                  = $false
@@ -3343,6 +3346,21 @@ function Invoke-ScpRemoteCommandsFile {
                 Write-ScpCommandsTrace -LogPath $TraceLogPath -Message (
                     'queue execute: enable-break (undo disable-break for today)')
             }
+            { $_ -in 'disable-unlocking', 'enable-unlocking' } {
+                if ($args.Count -gt 0) {
+                    Write-ScpCommandsTrace -LogPath $TraceLogPath -Level WARN -Message (
+                        "interpret line {0}: {1} ignores args (expected none)" -f $lineNo, $verbKey)
+                }
+                $result.RanAny = $true
+                $result.UnlockingEnabledValue = ($verbKey -eq 'enable-unlocking')
+                Write-ScpCommandsTrace -LogPath $TraceLogPath -Message $(
+                    if ($result.UnlockingEnabledValue) {
+                        'queue execute: enable-unlocking (re-enable the target account)'
+                    }
+                    else {
+                        'queue execute: disable-unlocking (disable the target account; locked screen cannot be unlocked)'
+                    })
+            }
             'set-break' {
                 $enabled = $true
                 if ($args.Count -gt 1) {
@@ -3436,7 +3454,7 @@ function Normalize-AccountNameForHibernateCompare {
 
 function Test-IsHibernateExemptAccount {
     <#
-      True when Name is ldorau or GER\ldorau (any slash/backslash spelling, case-insensitive).
+      True when Name is ldorau or GER\ldorau (case-insensitive).
     #>
     param([string]$Name)
     if (Get-Command Test-IsLoginTimeExemptAccount -ErrorAction SilentlyContinue) {
@@ -3491,6 +3509,198 @@ function Test-ShouldBlockComputerHibernate {
         }
     }
     return @{ Block = $false; Account = '' }
+}
+
+function Resolve-LocalAccountUserName {
+    <#
+      'piter', '.\piter' or 'COMPUTERNAME\piter' -> 'piter'; $null for a
+      domain (or other machine) account, which cannot be disabled locally.
+    #>
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $null }
+    $n = $Name.Trim() -replace '/', '\'
+    if (-not $n.Contains('\')) { return $n }
+    $parts = $n.Split([char[]]@('\'), 2)
+    if ($parts[0] -ne '.' -and $parts[0] -ine $env:COMPUTERNAME) { return $null }
+    if ([string]::IsNullOrWhiteSpace($parts[1])) { return $null }
+    return $parts[1]
+}
+
+function Test-IsUnlockingExemptAccount {
+    <#
+      disable-unlocking must never target ldorau: true for ldorau and GER\ldorau,
+      also .\ldorau, COMPUTER\ldorau, ANY\ldorau and ldorau@domain, in any case.
+    #>
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $n = $Name.Trim() -replace '/', '\'
+    while ($n.Contains('\\')) { $n = $n.Replace('\\', '\') }
+    $candidates = @($n, $n.Split('\')[-1], $n.Split('\')[-1].Split('@')[0])
+    foreach ($c in $candidates) {
+        if ($c.Trim() -ieq 'ldorau' -or $c.Trim() -ieq 'GER\ldorau') { return $true }
+        if ((Get-Command Test-IsLoginTimeExemptAccount -ErrorAction SilentlyContinue) -and
+            (Test-IsLoginTimeExemptAccount -Name $c)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Test-LocalUserIsAdministrator {
+    <#
+      True when the local user is a direct member of BUILTIN\Administrators
+      (resolved by SID, so localized group names work). Throws on probe failure.
+    #>
+    param([Parameter(Mandatory)][string]$UserName)
+    $sid = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
+    $groupName = $sid.Translate([System.Security.Principal.NTAccount]).Value.Split('\')[-1]
+    $group = [ADSI]('WinNT://{0}/{1},group' -f $env:COMPUTERNAME, $groupName)
+    $suffix = '/{0}/{1}' -f $env:COMPUTERNAME, $UserName
+    foreach ($member in @($group.Invoke('Members'))) {
+        $path = [string]$member.GetType().InvokeMember('ADsPath', 'GetProperty', $null, $member, $null)
+        if ($path.EndsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Set-TargetUserUnlockingEnabled {
+    <#
+      Remote commands.txt "disable-unlocking" / "enable-unlocking": disable or
+      enable the TargetUsername local account. A disabled account cannot unlock
+      its locked session (password, PIN or Windows Hello); running programs keep
+      running. The disable is day-scoped: the caller stores the day in
+      state.json and the poll loop re-enables the account on a later day.
+      Never disables an exempt (ldorau) or administrator account.
+      Returns @{ Ok; Changed; Detail }.
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][bool]$Enabled,
+        [string]$Reason = ''
+    )
+
+    $verb = if ($Enabled) { 'enable-unlocking' } else { 'disable-unlocking' }
+    $target = ''
+    try { $target = [string]$Config.TargetUsername } catch { $target = '' }
+    if (-not $Enabled -and (Test-IsUnlockingExemptAccount -Name $target)) {
+        return @{ Ok = $false; Changed = $false; Detail = (
+                "refused: '{0}' is an exempt account (never disabled)" -f $target) }
+    }
+    $user = Resolve-LocalAccountUserName -Name $target
+    if ([string]::IsNullOrWhiteSpace($user)) {
+        return @{ Ok = $false; Changed = $false; Detail = (
+                "TargetUsername '{0}' is empty or not a local account" -f $target) }
+    }
+
+    if (-not $Enabled) {
+        if (Test-IsUnlockingExemptAccount -Name $user) {
+            return @{ Ok = $false; Changed = $false; Detail = (
+                    "refused: '{0}' is an exempt account" -f $user) }
+        }
+        try {
+            if (Test-LocalUserIsAdministrator -UserName $user) {
+                return @{ Ok = $false; Changed = $false; Detail = (
+                        "refused: '{0}' is a member of Administrators" -f $user) }
+            }
+        }
+        catch {
+            return @{ Ok = $false; Changed = $false; Detail = (
+                    "refused: Administrators membership check failed: {0}" -f $_.Exception.Message) }
+        }
+    }
+
+    $ADS_UF_ACCOUNTDISABLE = 0x2
+    try {
+        $account = [ADSI]('WinNT://{0}/{1},user' -f $env:COMPUTERNAME, $user)
+        $flags = [int]$account.UserFlags.Value
+    }
+    catch {
+        return @{ Ok = $false; Changed = $false; Detail = (
+                "local account '{0}' not found: {1}" -f $user, $_.Exception.Message) }
+    }
+    $wasEnabled = (($flags -band $ADS_UF_ACCOUNTDISABLE) -eq 0)
+    if ($wasEnabled -eq $Enabled) {
+        return @{ Ok = $true; Changed = $false; Detail = (
+                "account '{0}' already {1}" -f $user, $(if ($Enabled) { 'enabled' } else { 'disabled' })) }
+    }
+
+    try {
+        if ($Enabled) {
+            $account.UserFlags.Value = ($flags -band (-bnot $ADS_UF_ACCOUNTDISABLE))
+        }
+        else {
+            $account.UserFlags.Value = ($flags -bor $ADS_UF_ACCOUNTDISABLE)
+        }
+        $account.SetInfo()
+    }
+    catch {
+        return @{ Ok = $false; Changed = $false; Detail = (
+                "{0} failed for '{1}': {2}" -f $verb, $user, $_.Exception.Message) }
+    }
+
+    $tag = if ($Enabled) { 'UNLOCKING_ENABLED' } else { 'UNLOCKING_DISABLED' }
+    if ((Get-Command Get-DailyLogPath -ErrorAction SilentlyContinue) -and
+        (Get-Command Write-DailyLogLine -ErrorAction SilentlyContinue)) {
+        try {
+            $dailyPath = Get-DailyLogPath -LogDirectory ([string]$Config.LogDirectory) -Date (Get-Date)
+            $line = '{0:yyyy-MM-dd HH:mm:ss} | {1} | account={2}' -f (Get-Date), $tag, $user
+            if (-not $Enabled) {
+                $line += (' | until_date={0:yyyy-MM-dd}' -f (Get-Date))
+            }
+            if (-not [string]::IsNullOrWhiteSpace($Reason)) {
+                $line += (' | reason={0}' -f $Reason)
+            }
+            Write-DailyLogLine -Path $dailyPath -Line $line
+        }
+        catch { }
+    }
+    return @{ Ok = $true; Changed = $true; Detail = (
+            "account '{0}' {1}" -f $user, $(if ($Enabled) { 'enabled' } else { 'disabled' })) }
+}
+
+function Invoke-HibernateDisableUnlocking {
+    <#
+      commands.txt "hibernate" (immediate or HH:MM): run disable-unlocking for
+      the current day just before shutdown /h. Best effort - never prevents the
+      hibernate. Skipped when the hibernate itself would be blocked (exempt).
+      Returns @{ Ok; Date; Summary } (Date = day saved, '' when not disabled).
+    #>
+    param([Parameter(Mandatory)]$Config)
+
+    $targetUser = ''
+    try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
+    $block = Test-ShouldBlockComputerHibernate -TargetUsername $targetUser
+    if ([bool]$block.Block) {
+        return @{ Ok = $false; Date = ''; Summary = (
+                "disable-unlocking before hibernate: skipped (exempt account '{0}')" -f $block.Account) }
+    }
+
+    try {
+        $unl = Set-TargetUserUnlockingEnabled -Config $Config -Enabled $false -Reason 'hibernate'
+    }
+    catch {
+        $unl = @{ Ok = $false; Changed = $false; Detail = $_.Exception.Message }
+    }
+    $summary = 'disable-unlocking before hibernate: {0} ({1})' -f `
+        $(if ([bool]$unl.Ok) { 'OK' } else { 'FAIL' }), $unl.Detail
+    $day = ''
+    if ([bool]$unl.Ok) {
+        $day = (Get-Date).ToString('yyyy-MM-dd')
+        if (Get-Command Save-UnlockingDisabledDateToStateFile -ErrorAction SilentlyContinue) {
+            try {
+                $null = Save-UnlockingDisabledDateToStateFile -Config $Config -Date $day
+            }
+            catch {
+                $summary += ('; state.json persist failed: {0}' -f $_.Exception.Message)
+            }
+        }
+    }
+    if (Get-Command Write-LoggerEvent -ErrorAction SilentlyContinue) {
+        Write-LoggerEvent -Level $(if ([bool]$unl.Ok) { 'INFO' } else { 'WARN' }) -Message $summary
+    }
+    return @{ Ok = [bool]$unl.Ok; Date = $day; Summary = $summary }
 }
 
 function Invoke-ComputerHibernate {
@@ -3947,6 +4157,7 @@ function Invoke-ScpCommandsFileExchange {
         WantDisableForcedBreak  = $false
         WantEnableForcedBreak   = $false
         UnlockQuotaEnabledValue = $null
+        UnlockingEnabledValue   = $null
         ResetSpecs              = New-Object System.Collections.ArrayList
         ConfigTransfers         = New-Object System.Collections.ArrayList
         RanAny                  = $false
@@ -4164,6 +4375,36 @@ function Invoke-ScpCommandsFileExchange {
         }
     }
 
+    # disable-unlocking / enable-unlocking: applied now (before update/restart).
+    # The disable day goes to state.json; the poll loop re-enables on a later day.
+    $unlockingSummary = '(none)'
+    $unlockingValue = $null
+    try { $unlockingValue = $cmdResult.UnlockingEnabledValue } catch { $unlockingValue = $null }
+    if ($null -ne $unlockingValue) {
+        $unlockVerb = if ([bool]$unlockingValue) { 'enable-unlocking' } else { 'disable-unlocking' }
+        try {
+            $unl = Set-TargetUserUnlockingEnabled -Config $Config -Enabled ([bool]$unlockingValue)
+        }
+        catch {
+            $unl = @{ Ok = $false; Changed = $false; Detail = $_.Exception.Message }
+        }
+        $unlockingSummary = '{0}: {1} ({2})' -f $unlockVerb, $(if ([bool]$unl.Ok) { 'OK' } else { 'FAIL' }), $unl.Detail
+        if ([bool]$unl.Ok -and (Get-Command Save-UnlockingDisabledDateToStateFile -ErrorAction SilentlyContinue)) {
+            $unlockDay = if ([bool]$unlockingValue) { '' } else { (Get-Date).ToString('yyyy-MM-dd') }
+            try {
+                $null = Save-UnlockingDisabledDateToStateFile -Config $Config -Date $unlockDay
+                if (-not [bool]$unlockingValue) {
+                    $unlockingSummary += ('; until end of {0}, re-enabled automatically on the next day' -f $unlockDay)
+                }
+            }
+            catch {
+                $unlockingSummary += ('; state.json persist failed: {0}' -f $_.Exception.Message)
+            }
+        }
+        Write-ScpCommandsTrace -LogPath $traceLogPath -Level $(if ([bool]$unl.Ok) { 'INFO' } else { 'WARN' }) -Message (
+            "execute: {0}" -f $unlockingSummary)
+    }
+
     # upload-config / download-config: transfer runtime config.json (file order).
     $configTransferSummaries = New-Object System.Collections.ArrayList
     $configTransfersEnum = @()
@@ -4267,6 +4508,7 @@ function Invoke-ScpCommandsFileExchange {
             if ($null -eq $setUnlockQuotaValue) { '(none)' }
             elseif ($setUnlockQuotaValue) { 't' }
             else { 'f' }))
+        ('Unlocking: {0}' -f $unlockingSummary)
         ('ConfigTransfers: {0}' -f $(
             if ($configTransferSummaries.Count -gt 0) {
                 ($configTransferSummaries -join '; ')
@@ -4477,6 +4719,9 @@ function Invoke-ScpCommandsFileExchange {
             if (Get-Command Write-LoggerEvent -ErrorAction SilentlyContinue) {
                 Write-LoggerEvent 'commands.txt hibernate: requesting system hibernate (shutdown /h).'
             }
+            $unlBeforeHib = Invoke-HibernateDisableUnlocking -Config $Config
+            Write-ScpCommandsTrace -LogPath $traceLogPath -Message (
+                "execute hibernate: {0}" -f $unlBeforeHib.Summary)
             $targetUser = ''
             try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
             $hib = Invoke-ComputerHibernate -TargetUsername $targetUser

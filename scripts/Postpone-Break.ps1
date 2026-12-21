@@ -207,6 +207,8 @@ try {
     }
     catch { }
 
+    # PowerShell names are case-insensitive: $logDirectory below IS the parameter.
+    $logDirectoryOverride = $LogDirectory
     $logDirectory = Join-Path $administratorProfile 'LoginTimeLogs'
     $raw = Get-Content -LiteralPath $resolvedConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $cfgAdmin = Get-OptionalPropertyValue -InputObject $raw -Name 'AdministratorProfile'
@@ -218,8 +220,8 @@ try {
     if (-not [string]::IsNullOrWhiteSpace([string]$cfgLogDir)) {
         $logDirectory = [string]$cfgLogDir
     }
-    if (-not [string]::IsNullOrWhiteSpace($LogDirectory)) {
-        $logDirectory = $LogDirectory
+    if (-not [string]::IsNullOrWhiteSpace($logDirectoryOverride)) {
+        $logDirectory = $logDirectoryOverride
     }
 
     $statePath = Join-Path $logDirectory 'state.json'

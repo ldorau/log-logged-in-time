@@ -211,7 +211,7 @@ function Normalize-AccountNameForExemptCompare {
 
 function Test-IsLoginTimeExemptAccount {
     <#
-      True when Name is ldorau or GER\ldorau (any slash/backslash spelling, case-insensitive).
+      True when Name is ldorau or GER\ldorau (case-insensitive).
     #>
     param([string]$Name)
     $n = Normalize-AccountNameForExemptCompare -Name $Name

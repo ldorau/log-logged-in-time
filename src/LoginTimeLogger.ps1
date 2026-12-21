@@ -29,6 +29,10 @@ $script:DisableForcedBreakDiskSaved = $false
 # Remote "enable-break" — undo today's disable-break on next poll.
 $script:PendingEnableForcedBreak = $false
 $script:EnableForcedBreakDiskSaved = $false
+# Remote "disable-unlocking" / "enable-unlocking" — day to sync into live state
+# ($null = nothing pending; '' = cleared by enable-unlocking).
+$script:PendingUnlockingDisabledDate = $null
+$script:UnlockingReenableFailLogged = $false
 # Remote "set-break [t|f]" — persist UnlockQuotaEnabled ($null = none).
 $script:PendingUnlockQuotaEnabled = $null
 # Remote "download-config" — reload runtime config.json on next poll.
@@ -607,7 +611,9 @@ function New-LoggerStateObject {
         # True after the 5-minute pre-hibernate warning was shown for this schedule.
         [bool]$PendingHibernateWarnShown = $false,
         # ISO UTC when a break postponed by Postpone-Break.ps1 restarts (null = none).
-        [AllowNull()]$ForcedBreakPostponedUntilUtc = $null
+        [AllowNull()]$ForcedBreakPostponedUntilUtc = $null,
+        # yyyy-MM-dd when remote "disable-unlocking" disabled the target account.
+        [string]$UnlockingDisabledDate = ''
     )
 
     if ([string]::IsNullOrWhiteSpace($Date)) {
@@ -659,6 +665,8 @@ function New-LoggerStateObject {
         PendingHibernateAfterSeconds = $pendingHib
         PendingHibernateWarnShown = [bool]$hibWarnShown
         ForcedBreakPostponedUntilUtc = $postponedUntil
+        # Not auto-expired on load: an older date means the account must be re-enabled.
+        UnlockingDisabledDate    = [string]$UnlockingDisabledDate
     }
 }
 
@@ -686,6 +694,7 @@ function New-LoggerStateFrom {
         PendingHibernateAfterSeconds = $State.PendingHibernateAfterSeconds
         PendingHibernateWarnShown    = $State.PendingHibernateWarnShown
         ForcedBreakPostponedUntilUtc = $State.ForcedBreakPostponedUntilUtc
+        UnlockingDisabledDate        = $State.UnlockingDisabledDate
     }
     if ($null -ne $Set) {
         foreach ($k in $Set.Keys) {
@@ -824,6 +833,7 @@ function ConvertTo-LoggerStateObject {
         try { $hibWarnShown = [bool]$hibWarnRaw } catch { $hibWarnShown = $false }
     }
     $postponedUntil = Get-OptionalPropertyValue -InputObject $State -Name 'ForcedBreakPostponedUntilUtc'
+    $unlockingDisabledDate = [string](Get-OptionalPropertyValue -InputObject $State -Name 'UnlockingDisabledDate')
 
     return (New-LoggerStateObject `
             -Date $date `
@@ -839,7 +849,8 @@ function ConvertTo-LoggerStateObject {
             -LockIntervals $lockIntervals `
             -PendingHibernateAfterSeconds $pendingHib `
             -PendingHibernateWarnShown $hibWarnShown `
-            -ForcedBreakPostponedUntilUtc $postponedUntil)
+            -ForcedBreakPostponedUntilUtc $postponedUntil `
+            -UnlockingDisabledDate $unlockingDisabledDate)
 }
 
 function Get-LockedSecondsInWindow {
@@ -1885,6 +1896,40 @@ function Clear-PendingHibernateAfterFromStateFile {
     return $true
 }
 
+function Save-UnlockingDisabledDateToStateFile {
+    <#
+      Persist the remote "disable-unlocking" day ('' after "enable-unlocking")
+      into state.json now, so update/restart in the same batch keeps it; the
+      poll loop syncs live state from $script:PendingUnlockingDisabledDate.
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][AllowEmptyString()][string]$Date
+    )
+
+    $logDir = ''
+    try { $logDir = [string]$Config.LogDirectory } catch { $logDir = '' }
+    if ([string]::IsNullOrWhiteSpace($logDir)) {
+        throw 'LogDirectory missing; cannot persist disable-unlocking to state.json.'
+    }
+    $statePath = Get-StatePath -LogDirectory $logDir
+    $quotaMinutes = 60
+    try {
+        if ($null -ne $Config.UnlockQuotaMinutes -and [int]$Config.UnlockQuotaMinutes -ge 1) {
+            $quotaMinutes = [int]$Config.UnlockQuotaMinutes
+        }
+    }
+    catch { $quotaMinutes = 60 }
+
+    $state = ConvertTo-LoggerStateObject `
+        -State (Read-State -Path $statePath -UnlockQuotaMinutes $quotaMinutes) `
+        -UnlockQuotaMinutes $quotaMinutes
+    $state = New-LoggerStateFrom -State $state -Set @{ UnlockingDisabledDate = $Date }
+    Write-State -Path $statePath -State $state
+    $script:PendingUnlockingDisabledDate = $Date
+    return $true
+}
+
 function Get-PrimaryIPv4Address {
     <#
       Best-effort primary IPv4 for this machine (default-route interface first).
@@ -2456,6 +2501,17 @@ function Apply-PendingHibernate {
     $script:PendingHibernateAfterSeconds = $null
     Write-LoggerEvent (
         ("hibernate: cumulative {0} >= {1}; requesting shutdown /h." -f $cumLabel, $threshLabel))
+
+    # commands.txt hibernate also disables unlocking for today, just before shutdown /h.
+    # Put the day into the live state too: on Hibernating the poll loop writes
+    # $State and skips the later pending sync, which would drop the day.
+    if (Get-Command Invoke-HibernateDisableUnlocking -ErrorAction SilentlyContinue) {
+        $unlBeforeHib = Invoke-HibernateDisableUnlocking -Config $Config
+        if (-not [string]::IsNullOrWhiteSpace([string]$unlBeforeHib.Date)) {
+            $State = New-LoggerStateFrom -State $State -Set @{ UnlockingDisabledDate = [string]$unlBeforeHib.Date }
+            $script:PendingUnlockingDisabledDate = $null
+        }
+    }
 
     $targetUser = ''
     try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
@@ -3254,6 +3310,34 @@ while ($true) {
             Write-State -Path $statePath -State $state
         }
 
+        # disable-unlocking is day-scoped: re-enable the target account on the
+        # first poll of a later day (also after resume/reboot into a new day).
+        $unlockingDay = [string]$state.UnlockingDisabledDate
+        if (-not [string]::IsNullOrWhiteSpace($unlockingDay) -and $unlockingDay -ne $today -and
+            (Get-Command Set-TargetUserUnlockingEnabled -ErrorAction SilentlyContinue)) {
+            $unl = $null
+            try {
+                $unl = Set-TargetUserUnlockingEnabled -Config $config -Enabled $true `
+                    -Reason ('day_rollover; was_disabled_for={0}' -f $unlockingDay)
+            }
+            catch {
+                $unl = @{ Ok = $false; Changed = $false; Detail = $_.Exception.Message }
+            }
+            if ([bool]$unl.Ok) {
+                $state = New-LoggerStateFrom -State $state -Set @{ UnlockingDisabledDate = '' }
+                Write-State -Path $statePath -State $state
+                Write-LoggerEvent ("disable-unlocking for {0} expired: {1}." -f $unlockingDay, $unl.Detail)
+                $script:UnlockingReenableFailLogged = $false
+            }
+            elseif (-not [bool]$script:UnlockingReenableFailLogged) {
+                # Retried every poll; logged once so a persistent failure does not spam.
+                Write-LoggerEvent -Level WARN -Message (
+                    "disable-unlocking for {0} expired but re-enabling failed (retrying each poll): {1}" -f `
+                        $unlockingDay, $unl.Detail)
+                $script:UnlockingReenableFailLogged = $true
+            }
+        }
+
         $wallElapsed = ($nowUtc - $lastPollUtc).TotalSeconds
         if ($wallElapsed -lt 0) {
             $wallElapsed = 0
@@ -3677,6 +3761,16 @@ while ($true) {
                 $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpCommands' -Context (
                     'Apply-PendingEnableForcedBreak failed')
             }
+        }
+
+        # Remote commands.txt "disable-unlocking" / "enable-unlocking" — sync live
+        # state with the day already saved to state.json during the exchange.
+        if ($null -ne $script:PendingUnlockingDisabledDate) {
+            $state = New-LoggerStateFrom -State $state -Set @{
+                UnlockingDisabledDate = [string]$script:PendingUnlockingDisabledDate
+            }
+            $script:PendingUnlockingDisabledDate = $null
+            Write-State -Path $statePath -State $state
         }
 
         # Remote commands.txt "set-break [t|f]" — config.json write + clear state pending.
