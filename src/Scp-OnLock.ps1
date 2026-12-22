@@ -3705,6 +3705,31 @@ function Invoke-HibernateDisableUnlocking {
     return @{ Ok = [bool]$unl.Ok; Date = $day; Summary = $summary }
 }
 
+function Invoke-HibernateFinalUpload {
+    <#
+      commands.txt "hibernate" (immediate or HH:MM): upload today's
+      unlocked-time log right before shutdown /h, after the HIBERNATE (and
+      UNLOCKING_DISABLED) lines were written. One attempt, so an unreachable
+      SCP host delays the hibernate by at most ~1 minute; never prevents it.
+    #>
+    param([Parameter(Mandatory)]$Config)
+
+    $targetUser = ''
+    try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
+    if ([bool](Test-ShouldBlockComputerHibernate -TargetUsername $targetUser).Block) {
+        return
+    }
+    try {
+        Invoke-ScpDailyUnlockedTimeCopy -Config $Config -MaxAttempts 1
+    }
+    catch {
+        if (Get-Command Write-LoggerEvent -ErrorAction SilentlyContinue) {
+            Write-LoggerEvent -Level WARN -Message (
+                "hibernate: final unlocked-time upload failed: {0}" -f $_.Exception.Message)
+        }
+    }
+}
+
 function Invoke-ComputerHibernate {
     <#
       Hibernate this machine via shutdown.exe /h (requires hibernation enabled
@@ -4721,9 +4746,21 @@ function Invoke-ScpCommandsFileExchange {
             if (Get-Command Write-LoggerEvent -ErrorAction SilentlyContinue) {
                 Write-LoggerEvent 'commands.txt hibernate: requesting system hibernate (shutdown /h).'
             }
+            if ((Get-Command Write-DailyLogLine -ErrorAction SilentlyContinue) -and
+                (Get-Command Format-Duration -ErrorAction SilentlyContinue)) {
+                try {
+                    $hibCum = Get-UnlockedSecondsTodayFromStateFile -Config $Config
+                    if ($null -eq $hibCum) { $hibCum = 0.0 }
+                    $hibLine = '{0:yyyy-MM-dd HH:mm:ss} | HIBERNATE | cumulative_today={1} | threshold=now' -f `
+                        (Get-Date), (Format-Duration $hibCum)
+                    Write-DailyLogLine -Path (Get-CurrentUnlockedTimeLogPath -Config $Config) -Line $hibLine
+                }
+                catch { }
+            }
             $unlBeforeHib = Invoke-HibernateDisableUnlocking -Config $Config
             Write-ScpCommandsTrace -LogPath $traceLogPath -Message (
                 "execute hibernate: {0}" -f $unlBeforeHib.Summary)
+            Invoke-HibernateFinalUpload -Config $Config
             $targetUser = ''
             try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
             $hib = Invoke-ComputerHibernate -TargetUsername $targetUser
@@ -4806,7 +4843,8 @@ function Invoke-ScpDailyUnlockedTimeCopy {
       honor the long BHistory connect backoff (retry next minute instead).
     #>
     param(
-        [Parameter(Mandatory)]$Config
+        [Parameter(Mandatory)]$Config,
+        [ValidateRange(1, 5)][int]$MaxAttempts = 2
     )
 
     if (-not (Test-ScpEndpointConfigured -Config $Config)) {
@@ -4853,7 +4891,7 @@ function Invoke-ScpDailyUnlockedTimeCopy {
 
         $connectTimeoutSec = 15
         $processTimeoutSec = 60
-        $maxAttempts = 2
+        $maxAttempts = $MaxAttempts
         $attempt = 0
         $ok = $false
         $stderr = ''

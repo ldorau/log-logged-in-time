@@ -2512,6 +2512,10 @@ function Apply-PendingHibernate {
             $script:PendingUnlockingDisabledDate = $null
         }
     }
+    # Last upload after the HIBERNATE line, so the SCP host has it before shutdown /h.
+    if (Get-Command Invoke-HibernateFinalUpload -ErrorAction SilentlyContinue) {
+        Invoke-HibernateFinalUpload -Config $Config
+    }
 
     $targetUser = ''
     try { $targetUser = [string]$Config.TargetUsername } catch { $targetUser = '' }
