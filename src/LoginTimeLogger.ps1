@@ -562,6 +562,67 @@ function Get-SummaryPath {
     Join-Path $LogDirectory 'unlocked-time-summary.csv'
 }
 
+function Get-PreviousDayDatePath {
+    param([Parameter(Mandatory)][string]$LogDirectory)
+    Join-Path $LogDirectory 'previous-day-date.txt'
+}
+
+function Write-PreviousDayDate {
+    <#
+      Day rollover: overwrite LogDirectory\previous-day-date.txt with the
+      ended day (yyyy-MM-dd, no BOM). Failures are logged, never thrown.
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$EndedDate
+    )
+    $path = Get-PreviousDayDatePath -LogDirectory $Config.LogDirectory
+    try {
+        [System.IO.File]::WriteAllText($path, $EndedDate + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+    }
+    catch {
+        Write-LoggerEvent -Level WARN -Message (
+            "Failed to write previous day date '{0}' to '{1}': {2}" -f $EndedDate, $path, $_.Exception.Message)
+    }
+}
+
+function Invoke-PreviousDayLogsUploadIfPending {
+    <#
+      Uploads every *yyyy-MM-dd* log of the day in previous-day-date.txt once.
+      Done when previous-day-uploaded.txt holds the same date, so a failed
+      upload is retried (1-minute cycle) across restarts and updates.
+    #>
+    param([Parameter(Mandatory)]$Config)
+
+    if (-not (Get-Command Invoke-ScpDayLogsCopy -ErrorAction SilentlyContinue)) {
+        return
+    }
+    $datePath = Get-PreviousDayDatePath -LogDirectory $Config.LogDirectory
+    if (-not (Test-Path -LiteralPath $datePath)) {
+        return
+    }
+    $prevDay = ([string](Get-Content -LiteralPath $datePath -Raw -ErrorAction SilentlyContinue)).Trim()
+    if ($prevDay -notmatch '^\d{4}-\d{2}-\d{2}$') {
+        return
+    }
+    $donePath = Join-Path $Config.LogDirectory 'previous-day-uploaded.txt'
+    if (Test-Path -LiteralPath $donePath) {
+        $doneDay = ([string](Get-Content -LiteralPath $donePath -Raw -ErrorAction SilentlyContinue)).Trim()
+        if ($doneDay -eq $prevDay) {
+            return
+        }
+    }
+    if (Invoke-ScpDayLogsCopy -Config $Config -Date $prevDay) {
+        try {
+            [System.IO.File]::WriteAllText($donePath, $prevDay + "`r`n", (New-Object System.Text.UTF8Encoding($false)))
+        }
+        catch {
+            Write-LoggerEvent -Level WARN -Message (
+                "Failed to write '{0}': {1}" -f $donePath, $_.Exception.Message)
+        }
+    }
+}
+
 function Normalize-LockIntervals {
     <#
       Coerce LockIntervals JSON/array into @{ StartUtc; EndUtc } objects.
@@ -3285,9 +3346,15 @@ while ($true) {
         $state = ConvertTo-LoggerStateObject -State $state `
             -UnlockQuotaMinutes ([int]$config.UnlockQuotaMinutes)
 
+        $rolledOver = $false
         if ($state.Date -ne $today) {
+            $rolledOver = $true
             if ($state.UnlockedSecondsToday -gt 0 -or $state.LastUnlocked) {
                 Write-DayRollover -Config $config -State $state -EndedDate $state.Date
+            }
+            # Every rollover, also after a day with no unlocked time.
+            if (-not [string]::IsNullOrWhiteSpace([string]$state.Date)) {
+                Write-PreviousDayDate -Config $config -EndedDate ([string]$state.Date)
             }
             # Reset day counters; keep session/lock tracking and in-progress min-break.
             # ForcedBreakDisabledDate is day-scoped (cleared unless it is already
@@ -3341,6 +3408,17 @@ while ($true) {
                     "disable-unlocking for {0} expired but re-enabling failed (retrying each poll): {1}" -f `
                         $unlockingDay, $unl.Detail)
                 $script:UnlockingReenableFailLogged = $true
+            }
+        }
+
+        # Upload the ended day's logs now; failures retry on the 1-minute cycle.
+        if ($rolledOver) {
+            try {
+                Invoke-PreviousDayLogsUploadIfPending -Config $config
+            }
+            catch {
+                $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpDayLogs' -Context (
+                    'Unexpected previous-day logs upload failure')
             }
         }
 
@@ -3682,6 +3760,7 @@ while ($true) {
                     'Unexpected SCP host ping guard failure')
             }
 
+            $dailyOkBefore = $script:LastScpDailyOkUtc
             try {
                 if (Get-Command Invoke-ScpDailyUnlockedTimeCopy -ErrorAction SilentlyContinue) {
                     Invoke-ScpDailyUnlockedTimeCopy -Config $config
@@ -3691,6 +3770,22 @@ while ($true) {
             catch {
                 $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpDaily' -Context (
                     'Unexpected SCP daily unlocked-time failure')
+            }
+
+            # Retry a previous-day upload that failed at rollover (no-op once done).
+            # Skipped on the rollover poll itself (it already tried) and unless the
+            # day-log upload above just succeeded: failed connects block the poll
+            # loop, and blocked time is not credited as unlocked time.
+            $dailyOkNow = ($null -ne $script:LastScpDailyOkUtc) -and
+                ($null -eq $dailyOkBefore -or $script:LastScpDailyOkUtc -gt $dailyOkBefore)
+            if (-not $rolledOver -and $dailyOkNow) {
+                try {
+                    Invoke-PreviousDayLogsUploadIfPending -Config $config
+                }
+                catch {
+                    $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpDayLogs' -Context (
+                        'Unexpected previous-day logs upload failure')
+                }
             }
         }
 

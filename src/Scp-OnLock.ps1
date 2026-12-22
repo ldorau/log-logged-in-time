@@ -36,6 +36,8 @@ $script:PendingHibernateAfterSeconds = $null
 # Throttle connect-timeout noise (errors.log / email) when the remote is down.
 $script:LastScpConnectFailLogUtc = $null
 $script:LastScpAllowReconcileUtc = $null
+# UTC of the last successful 1-minute day-log upload (remote known reachable).
+$script:LastScpDailyOkUtc = $null
 # After SSH connect/banner failures, skip BHistory/lock upload cycles until this UTC time.
 # commands.txt exchange does NOT honor this (stays on its 1-minute timer).
 $script:ScpConnectBackoffUntilUtc = $null
@@ -4946,6 +4948,7 @@ function Invoke-ScpDailyUnlockedTimeCopy {
                 }
                 if (-not (Test-ScpCopyFailed -ExitCode $runExit -StdErr "$stderr" -TimedOut ([bool]$run.TimedOut))) {
                     $ok = $true
+                    $script:LastScpDailyOkUtc = [datetime]::UtcNow
                     Clear-ScpConnectBackoff
                     Write-LoggerEvent ("SCP daily unlocked-time succeeded -> {0}: {1}" -f `
                             $remoteTarget, $dailyPath)
@@ -4991,6 +4994,182 @@ function Invoke-ScpDailyUnlockedTimeCopy {
     catch {
         $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpDaily' -Context (
             'SCP daily unlocked-time failed')
+    }
+}
+
+function Get-ScpDayLogFiles {
+    <#
+      Every file whose name contains -Date (yyyy-MM-dd): under LogDirectory
+      (recursive: day log, service log, bhist CSVs, ...) and next to the
+      error log (errors-yyyy-MM-dd.log).
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$Date
+    )
+
+    $files = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    $filter = '*{0}*' -f $Date
+    $dirs = New-Object System.Collections.Generic.List[object]
+    if (-not [string]::IsNullOrWhiteSpace([string]$Config.LogDirectory)) {
+        $dirs.Add(@{ Path = [string]$Config.LogDirectory; Recurse = $true })
+    }
+    if (Get-Command Get-ErrorLogPath -ErrorAction SilentlyContinue) {
+        try {
+            $dirs.Add(@{ Path = (Split-Path -Parent (Get-ErrorLogPath)); Recurse = $false })
+        }
+        catch { }
+    }
+    foreach ($d in $dirs) {
+        if ([string]::IsNullOrWhiteSpace([string]$d.Path) -or -not (Test-Path -LiteralPath $d.Path)) {
+            continue
+        }
+        Get-ChildItem -LiteralPath $d.Path -File -Force -Recurse:([bool]$d.Recurse) `
+            -Filter $filter -ErrorAction SilentlyContinue |
+            Sort-Object FullName |
+            ForEach-Object {
+                $key = $_.FullName.ToLowerInvariant()
+                if (-not $seen.ContainsKey($key)) {
+                    $seen[$key] = $true
+                    $files.Add($_.FullName)
+                }
+            }
+    }
+    return @($files)
+}
+
+function Invoke-ScpDayLogsCopy {
+    <#
+    .SYNOPSIS
+      SCP every log of one day (Get-ScpDayLogFiles) to ScpRemoteDirectory.
+      Returns $true when the copy succeeded or there was nothing to copy,
+      $false when the caller should retry later.
+    #>
+    param(
+        [Parameter(Mandatory)]$Config,
+        [Parameter(Mandatory)][string]$Date
+    )
+
+    if (-not (Test-ScpEndpointConfigured -Config $Config)) {
+        return $false
+    }
+
+    try {
+        $files = @(Get-ScpDayLogFiles -Config $Config -Date $Date)
+        if ($files.Count -eq 0) {
+            Write-LoggerEvent ("SCP day logs {0}: no files to upload." -f $Date)
+            return $true
+        }
+
+        $scpExe = Find-ScpExecutable
+        if (-not $scpExe) {
+            Write-LoggerEvent -Level WARN -Message ("SCP day logs {0} skipped: scp.exe not found." -f $Date)
+            return $false
+        }
+        if (-not (Test-Path -LiteralPath $Config.ScpIdentityFile)) {
+            Write-LoggerEvent -Level WARN -Message (
+                "SCP day logs {0} skipped: identity file missing: {1}" -f $Date, $Config.ScpIdentityFile)
+            return $false
+        }
+        try {
+            Protect-ScpPrivateKeyFile -IdentityPath ([string]$Config.ScpIdentityFile)
+        }
+        catch {
+            Write-LoggerEvent -Level WARN -Message (
+                "SCP identity ACL harden failed: {0}" -f $_.Exception.Message)
+        }
+
+        $remoteDir = ([string]$Config.ScpRemoteDirectory).Trim()
+        if (-not $remoteDir.EndsWith('/')) {
+            $remoteDir = $remoteDir + '/'
+        }
+        $remoteTarget = '{0}@{1}:{2}' -f ([string]$Config.ScpUser).Trim(), ([string]$Config.ScpHost).Trim(), $remoteDir
+        $port = 22
+        if ($null -ne $Config.ScpPort -and [int]$Config.ScpPort -gt 0) {
+            $port = [int]$Config.ScpPort
+        }
+
+        # Payload-scaled hard cap (~50 KiB/s floor + 60s slack), clamp 90..600.
+        $totalBytes = [int64]0
+        foreach ($f in $files) {
+            try { $totalBytes += [int64](Get-Item -LiteralPath $f -Force).Length } catch { }
+        }
+        $processTimeoutSec = 60 + [int][Math]::Ceiling($totalBytes / 51200.0)
+        if ($processTimeoutSec -lt 90) { $processTimeoutSec = 90 }
+        if ($processTimeoutSec -gt 600) { $processTimeoutSec = 600 }
+
+        $maxAttempts = 2
+        $attempt = 0
+        $stderr = ''
+        $runExit = -1
+        while ($attempt -lt $maxAttempts) {
+            $attempt++
+            $null = Invoke-ScpOutboundAllowReconcile -Config $Config
+            $argList = New-Object System.Collections.Generic.List[string]
+            Add-ScpCommonSshOptions -ArgumentList $argList `
+                -IdentityFile ([string]$Config.ScpIdentityFile) `
+                -Port $port `
+                -KnownHostsFile ([string]$Config.ScpKnownHostsFile) `
+                -ConnectTimeoutSeconds 15 `
+                -VerboseSsh
+            foreach ($f in $files) { $argList.Add($f) }
+            $argList.Add($remoteTarget)
+
+            Write-LoggerEvent ("SCP day logs {0}: uploading {1} file(s) to {2} (timeout {3}s, attempt {4}/{5}): {6}" -f `
+                    $Date, $files.Count, $remoteTarget, $processTimeoutSec, $attempt, $maxAttempts, ($files -join '; '))
+
+            $outFile = Join-Path $env:TEMP ('LoginTimeLogger-scp-day-{0}.out' -f [guid]::NewGuid().ToString('N'))
+            $errFile = Join-Path $env:TEMP ('LoginTimeLogger-scp-day-{0}.err' -f [guid]::NewGuid().ToString('N'))
+            try {
+                $argLine = ConvertTo-ScpArgumentLine -Arguments $argList.ToArray()
+                $run = Invoke-ScpProcessWithTimeout -ScpExe $scpExe -ArgumentList $argLine `
+                    -StdOutPath $outFile -StdErrPath $errFile -TimeoutSeconds $processTimeoutSec
+                $stderr = ''
+                if (Test-Path -LiteralPath $errFile) {
+                    $stderr = [string](Get-Content -LiteralPath $errFile -Raw -ErrorAction SilentlyContinue)
+                }
+                $runExit = -1
+                if ($null -ne $run.ExitCode) { $runExit = [int]$run.ExitCode }
+                if ([bool]$run.TimedOut) {
+                    $stderr = (("timed out after {0}s`r`n{1}" -f $processTimeoutSec, $stderr)).Trim()
+                }
+                if (-not (Test-ScpCopyFailed -ExitCode $runExit -StdErr "$stderr" -TimedOut ([bool]$run.TimedOut))) {
+                    Clear-ScpConnectBackoff
+                    Write-LoggerEvent ("SCP day logs {0} succeeded ({1} file(s)) -> {2}" -f `
+                            $Date, $files.Count, $remoteTarget)
+                    return $true
+                }
+                # Retry only fast connect failures; a stalled transfer already
+                # used the whole timeout and would block the poll loop again.
+                $connectFail = (-not [bool]$run.TimedOut) -and (Test-ScpConnectFailure -StdErr "$stderr")
+                if ($connectFail -and $attempt -lt $maxAttempts) {
+                    $null = Invoke-ScpOutboundAllowReconcile -Config $Config -Force
+                    Write-LoggerEvent (
+                        "SCP day logs {0} connect failed (attempt {1}); retrying in 2s." -f $Date, $attempt)
+                    Start-Sleep -Seconds 2
+                    continue
+                }
+                break
+            }
+            finally {
+                Remove-Item -LiteralPath $outFile, $errFile -Force -ErrorAction SilentlyContinue
+            }
+        }
+
+        $reportedExit = $runExit
+        $verboseExit = Get-ScpVerboseExitStatus -StdErr "$stderr"
+        if ($null -ne $verboseExit) { $reportedExit = $verboseExit }
+        $msg = ("SCP day logs {0} failed (exit {1}); retrying next minute. files={2}; stderr={3}" -f `
+                $Date, $reportedExit, ($files -join '; '), ("$stderr").Trim())
+        # Throttled: the caller retries every minute until it succeeds.
+        $null = Write-ScpConnectFailureThrottled -Message $msg -Level 'WARN'
+        return $false
+    }
+    catch {
+        $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpDayLogs' -Context (
+            "SCP day logs {0} failed" -f $Date)
+        return $false
     }
 }
 
