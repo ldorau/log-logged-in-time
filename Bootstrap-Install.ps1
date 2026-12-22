@@ -338,7 +338,7 @@ catch {
             if (-not (Test-Path -LiteralPath $fallbackDir)) {
                 New-Item -ItemType Directory -Path $fallbackDir -Force | Out-Null
             }
-            $fallbackLog = Join-Path $fallbackDir 'errors.log'
+            $fallbackLog = Join-Path $fallbackDir ('errors-{0:yyyy-MM-dd}.log' -f (Get-Date))
             $text = @(
                 '---------- ERROR DETAILS ----------'
                 ('{0:yyyy-MM-dd HH:mm:ss} [ERROR] [Bootstrap-Install]' -f (Get-Date))

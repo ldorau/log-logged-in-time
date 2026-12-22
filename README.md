@@ -66,8 +66,8 @@ Existing installs that receive `UnlockQuota*` via **self-update** merge get `Unl
 **Off by default** (`ScpOnLockEnabled: false`). When enabled, each time the target session leaves unlocked-active (screen lock / away), the monitor runs `scp` to copy:
 
 - the **two newest** `unlocked-time-*.log` files under `LogDirectory`
-- all error logs (`errors.log` / `*error*.log`, including the configured error log path)
-- `service.log`
+- today's and yesterday's per-day error logs (`errors-YYYY-MM-DD.log`, plus any `*error*.log` under `LogDirectory`)
+- today's and yesterday's per-day service logs (`service-YYYY-MM-DD.log`)
 
 to `ScpUser@ScpHost:ScpRemoteDirectory/`. Uses OpenSSH `scp.exe` with key auth (`BatchMode=yes`), `ServerAliveInterval` keepalives, and a **payload-scaled hard process timeout** (90–600s) so a stalled transfer cannot block the monitor for hours. Defaults for empty key paths:
 
@@ -165,7 +165,7 @@ That is `LogDirectory` from config, or `<AdministratorProfile>\LoginTimeLogs` wh
 | `unlocked-time-YYYY-MM-DD.log` | Lock/unlock transitions, heartbeats, day total, manual cumulative tags |
 | `unlocked-time-summary.csv` | One row per completed day (`Date;UnlockedSeconds;UnlockedHours;TargetUsername`) |
 | `state.json` | Running total for the current day |
-| `service.log` | Monitor diagnostics |
+| `service-YYYY-MM-DD.log` | Monitor diagnostics (one file per day) |
 | `debug.log` | Verbose traces (e.g. remote `break` dialog/launch) |
 
 ### Daily log field meanings (`unlocked-time-YYYY-MM-DD.log`)
@@ -209,9 +209,9 @@ Manual cumulative lines also include `previous=` (value before the change) and `
 
 **Error log** (install, monitor, and helper failures — separate from the daily time logs):
 
-`<AdministratorProfile>\LoginTimeLogger\errors.log` (example: `C:\Users\AdminName\LoginTimeLogger\errors.log`)
+`<AdministratorProfile>\LoginTimeLogger\errors-YYYY-MM-DD.log`, one file per day (example: `C:\Users\AdminName\LoginTimeLogger\errors-2026-12-22.log`)
 
-Errors are also printed to the screen. If that path is not writable, a fallback is used: `%TEMP%\LoginTimeLogger\errors.log`.
+Errors are also printed to the screen. If that path is not writable, a fallback is used: `%TEMP%\LoginTimeLogger\errors-YYYY-MM-DD.log`.
 
 ## Reinstall
 

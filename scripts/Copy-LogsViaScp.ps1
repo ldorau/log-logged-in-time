@@ -5,7 +5,7 @@
 .DESCRIPTION
   Reads the LoginTimeLogger runtime config and uploads:
     - every unlocked-time-*.log under LogDirectory
-    - all error logs (errors.log / *error*.log, plus Get-ErrorLogPath)
+    - all per-day error logs (errors-YYYY-MM-DD.log / *error*.log)
     - debug.log (break / unlock-warn traces under LogDirectory)
     - state.json
     - runtime config.json (AdministratorProfile\LoginTimeLogger\config.json)

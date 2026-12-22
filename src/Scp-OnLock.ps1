@@ -1872,7 +1872,8 @@ function Get-ScpOnLockMissingConfigFields {
 function Get-ScpOnLockSourceFiles {
     <#
       Collects log files for SCP-on-lock: the two newest unlocked-time-*.log
-      files under LogDirectory, all error logs, service.log, and today's
+      files under LogDirectory, today's and yesterday's errors-yyyy-MM-dd.log
+      and service-yyyy-MM-dd.log, and today's
       BH under LogDirectory\bhist (after convert).
       Does not copy summary CSV, state.json, or older time logs.
     #>
@@ -1930,20 +1931,24 @@ function Get-ScpOnLockSourceFiles {
         & $addFile $TimeLogPath
     }
 
-    # All error logs: explicit path, current Get-ErrorLogPath, and errors.log under LogDirectory.
+    # Per-day error/service logs: today's and yesterday's (the previous day's
+    # tail written before midnight), plus the explicit path and any
+    # *error*.log under LogDirectory.
+    $logDays = @((Get-Date), (Get-Date).AddDays(-1))
     & $addFile $ErrorLogPath
     if (Get-Command Get-ErrorLogPath -ErrorAction SilentlyContinue) {
-        try { & $addFile (Get-ErrorLogPath) } catch { }
+        foreach ($d in $logDays) {
+            try { & $addFile (Get-ErrorLogPath -Date $d) } catch { }
+        }
     }
     if (-not [string]::IsNullOrWhiteSpace($logDir) -and (Test-Path -LiteralPath $logDir)) {
-        Get-ChildItem -LiteralPath $logDir -File -Force `
-            -Filter 'errors.log' -ErrorAction SilentlyContinue |
-            ForEach-Object { & $addFile $_.FullName }
         Get-ChildItem -LiteralPath $logDir -File -Force `
             -Filter '*error*.log' -ErrorAction SilentlyContinue |
             ForEach-Object { & $addFile $_.FullName }
 
-        & $addFile (Join-Path $logDir 'service.log')
+        foreach ($d in $logDays) {
+            & $addFile (Get-ServiceLogPath -LogDirectory $logDir -Date $d)
+        }
     }
 
     # Today's history CSVs: convert then include every log-history-*-YYYY-MM-DD.csv.
@@ -1970,13 +1975,13 @@ function Get-ScpOnLockSourceFiles {
 function Get-ScpManualSourceFiles {
     <#
       Collects a fuller set for manual SCP: every unlocked-time-*.log under
-      LogDirectory, all error logs, debug.log, state.json, every *.csv under
+      LogDirectory, all per-day error logs, debug.log, state.json, every *.csv under
       LogDirectory (recursive, including bhist history CSVs and
       unlocked-time-summary.csv), any raw History DB copies already under
       LogDirectory (log-history-* without a .csv extension), and the runtime
       LoginTimeLogger config.json (ConfigPath / AdministratorProfile).
       Refreshes today's history CSVs via New-BHistoryCsvExports when available.
-      Does not include service.log or stage live BH (callers use
+      Does not include service logs or stage live BH (callers use
       New-ScpBHistoryUploadFiles).
     #>
     param(
@@ -2030,9 +2035,6 @@ function Get-ScpManualSourceFiles {
         & $addFile (Join-Path $logDir 'debug.log')
 
         Get-ChildItem -LiteralPath $logDir -File -Force `
-            -Filter 'errors.log' -ErrorAction SilentlyContinue |
-            ForEach-Object { & $addFile $_.FullName }
-        Get-ChildItem -LiteralPath $logDir -File -Force `
             -Filter '*error*.log' -ErrorAction SilentlyContinue |
             ForEach-Object { & $addFile $_.FullName }
 
@@ -2050,9 +2052,21 @@ function Get-ScpManualSourceFiles {
             ForEach-Object { & $addFile $_.FullName }
     }
 
+    # Every per-day errors-yyyy-MM-dd.log next to today's error log.
     & $addFile $ErrorLogPath
     if (Get-Command Get-ErrorLogPath -ErrorAction SilentlyContinue) {
-        try { & $addFile (Get-ErrorLogPath) } catch { }
+        try {
+            $todayErrorLog = Get-ErrorLogPath
+            & $addFile $todayErrorLog
+            $errorLogDir = Split-Path -Parent $todayErrorLog
+            if (-not [string]::IsNullOrWhiteSpace($errorLogDir) -and (Test-Path -LiteralPath $errorLogDir)) {
+                Get-ChildItem -LiteralPath $errorLogDir -File -Force `
+                    -Filter 'errors-*.log' -ErrorAction SilentlyContinue |
+                    Sort-Object Name |
+                    ForEach-Object { & $addFile $_.FullName }
+            }
+        }
+        catch { }
     }
 
     # Runtime settings used by the monitor on this machine.
@@ -2079,7 +2093,7 @@ function Get-ScpManualSourceFiles {
 
 function Send-LoginTimeLoggerFailureAlert {
     <#
-      Emails a monitor failure with errors.log / service.log attached (when SMTP
+      Emails a monitor failure with today's error / service logs attached (when SMTP
       is enabled). Used for SCP-on-lock, SCP BHistory/daily, and BHistory CSV
       convert failures.
     #>
@@ -2109,7 +2123,7 @@ function Send-LoginTimeLoggerFailureAlert {
         try { & $add (Get-ErrorLogPath) } catch { }
     }
     if ($Config -and -not [string]::IsNullOrWhiteSpace([string]$Config.LogDirectory)) {
-        & $add (Join-Path ([string]$Config.LogDirectory) 'service.log')
+        & $add (Get-ServiceLogPath -LogDirectory ([string]$Config.LogDirectory))
     }
     foreach ($extra in @($ExtraAttachment)) {
         & $add $extra
@@ -2146,8 +2160,9 @@ function Invoke-ScpLogCopyOnLock {
     <#
     .SYNOPSIS
       Copies LoginTimeLogger logs to the configured remote via scp on screen lock.
-      Copies the two newest unlocked-time-*.log files, all error logs,
-      service.log, and today's BH CSVs under LogDirectory\bhist.
+      Copies the two newest unlocked-time-*.log files, today's and
+      yesterday's error / service logs, and today's BH CSVs under
+      LogDirectory\bhist.
       Failures are logged; they do not stop the monitor. Failed copies also
       email with error logs attached when SMTP is enabled.
     #>
@@ -2544,7 +2559,7 @@ function ConvertTo-ScpArgumentLine {
 
 function Write-ScpCommandsTrace {
     <#
-      Append a set -x style line (+ ...) to the commands run log and service.log.
+      Append a set -x style line (+ ...) to the commands run log and today's service log.
     #>
     param(
         [Parameter(Mandatory)][string]$LogPath,
@@ -3828,7 +3843,7 @@ function Send-ScpCommandsRunAlert {
     $stamp = [datetime]::UtcNow.ToString('yyyyMMddTHHmmss')
     $attachments = New-Object System.Collections.Generic.List[string]
     if ($Config -and -not [string]::IsNullOrWhiteSpace([string]$Config.LogDirectory)) {
-        $svc = Join-Path ([string]$Config.LogDirectory) 'service.log'
+        $svc = Get-ServiceLogPath -LogDirectory ([string]$Config.LogDirectory)
         if (Test-Path -LiteralPath $svc) { $attachments.Add($svc) }
     }
 

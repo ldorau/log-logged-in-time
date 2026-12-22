@@ -64,7 +64,7 @@ Default location (example AdministratorProfile=C:\Users\AdminName):
   unlocked-time-YYYY-MM-DD.log  - lock/unlock transitions, heartbeats, day total
   unlocked-time-summary.csv     - one row per completed day
   state.json                    - running total for the current day
-  service.log                   - monitor diagnostics
+  service-YYYY-MM-DD.log        - monitor diagnostics (one file per day)
 
 Daily log fields (unlocked-time-YYYY-MM-DD.log):
   cumulative_today=
@@ -88,7 +88,7 @@ Daily log fields (unlocked-time-YYYY-MM-DD.log):
     status; the duration is still cumulative_today=
 
 Error log (same admin profile; separate from daily time logs):
-  C:\Users\AdminName\LoginTimeLogger\errors.log
+  C:\Users\AdminName\LoginTimeLogger\errors-YYYY-MM-DD.log (one file per day)
   All script errors/warnings are printed to the screen and appended here.
 
 Self-update (on by default; UpdateEnabled=true):
@@ -137,7 +137,7 @@ Project layout
   scripts\WtsLockProbe.ps1    - background worker for Test-WtsLockProbe
   scripts\Invoke-UnlockedTimeInvestigation.ps1 - two-account investigation
   scripts\Invoke-UnlockedTimeInvestigation-OneAccount.ps1 - one-account investigation
-  src\Common-Error.ps1        - screen + Administrator errors.log helper
+  src\Common-Error.ps1        - screen + Administrator error log helper
   INSTALL.txt                 - installation guide
   README.txt                  - this file
 

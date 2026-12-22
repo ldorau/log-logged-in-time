@@ -36,7 +36,7 @@ Converts today’s History DBs and uploads every current-date CSV under
 
 When `ScpOnLockEnabled` is true, lock-time SCP also converts and uploads today’s
 `log-history-*-YYYY-MM-DD.csv` files (along with the usual unlocked-time logs,
-error logs, and `service.log`).
+error logs, and the per-day `service-YYYY-MM-DD.log`).
 
 ### Manual fuller upload
 

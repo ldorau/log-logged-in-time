@@ -374,22 +374,24 @@ function Send-LoginTimeSmtpAlert {
                 $attachmentNotes.Add(("attached: {0} ({1} bytes)" -f $full, $item.Length))
             }
 
-            # Mail clients often hide/block .log; attach as a real service.txt leaf name.
-            if ([string]::Equals($item.Name, 'service.log', [StringComparison]::OrdinalIgnoreCase)) {
+            # Mail clients often hide/block .log; attach service[-yyyy-MM-dd].log
+            # as a real service[-yyyy-MM-dd].txt leaf name.
+            if ($item.Name -match '^service(-\d{4}-\d{2}-\d{2})?\.log$') {
+                $txtName = [System.IO.Path]::ChangeExtension($item.Name, '.txt')
                 try {
                     $txtDir = Join-Path $env:TEMP (
                         'LoginTimeLogger-svc-{0}' -f [guid]::NewGuid().ToString('N'))
                     New-Item -ItemType Directory -Path $txtDir -Force | Out-Null
-                    $txtPath = Join-Path $txtDir 'service.txt'
+                    $txtPath = Join-Path $txtDir $txtName
                     Copy-Item -LiteralPath $attachPath -Destination $txtPath -Force -ErrorAction Stop
                     $tempAttachments.Add($txtPath)
                     $tempAttachments.Add($txtDir)
-                    $attachmentNotes.Add('renamed for mail: service.log -> service.txt')
+                    $attachmentNotes.Add(('renamed for mail: {0} -> {1}' -f $item.Name, $txtName))
                     $attachPath = $txtPath
                 }
                 catch {
-                    $attachmentNotes.Add(('service.log -> service.txt copy failed; attaching original: {0}' -f `
-                            $_.Exception.Message))
+                    $attachmentNotes.Add(('{0} -> {1} copy failed; attaching original: {2}' -f `
+                            $item.Name, $txtName, $_.Exception.Message))
                 }
             }
 
@@ -468,7 +470,7 @@ function Send-LoginTimeSmtpAlert {
 function Send-LoginTimeCommandsRunSmtpAlert {
     <#
       Commands.txt run alert: inline commands-run-*.log at the start of the body
-      and attach LogDirectory\service.log (sent as service.txt).
+      and attach today's LogDirectory\service-yyyy-MM-dd.log (sent as .txt).
     #>
     param(
         [Parameter(Mandatory)]$Config,
@@ -501,7 +503,7 @@ function Send-LoginTimeCommandsRunSmtpAlert {
 
     $attachments = New-Object System.Collections.Generic.List[string]
     if ($Config -and -not [string]::IsNullOrWhiteSpace([string]$Config.LogDirectory)) {
-        $svc = Join-Path ([string]$Config.LogDirectory) 'service.log'
+        $svc = Get-ServiceLogPath -LogDirectory ([string]$Config.LogDirectory)
         if (Test-Path -LiteralPath $svc) {
             $attachments.Add($svc)
         }

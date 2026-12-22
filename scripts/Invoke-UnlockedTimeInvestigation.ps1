@@ -7,7 +7,7 @@
   Walks through Steps 1-5 of an unlocked-time investigation for a measured
   account: Test-Session snapshots, background SessionQuery probe (SignalFile /
   SecurityLog / WTS), repeated post-lock samples, Status, and copies of
-  LoginTimeLogs / config / errors.log / lock-signal into one output folder.
+  LoginTimeLogs / config / errors-*.log / lock-signal into one output folder.
   Paths and account names are prompted or taken from parameters / runtime config
   (no hardcoded machine users or profile paths).
 .PARAMETER TargetUsername
@@ -429,7 +429,7 @@ try {
     $null = Invoke-CapturedScript -ScriptPath $statusScript `
         -OutFile (Join-Path $outDir '05-status.txt')
 
-    Write-Journal -Message 'Collecting LoginTimeLogs / config / errors.log / lock-signal'
+    Write-Journal -Message 'Collecting LoginTimeLogs / config / errors-*.log / lock-signal'
     if (Test-Path -LiteralPath $paths.LogDirectory) {
         Copy-Item -Path (Join-Path $paths.LogDirectory '*') -Destination $logsDir -Force -ErrorAction SilentlyContinue
     }
@@ -439,8 +439,11 @@ try {
     if (Test-Path -LiteralPath $paths.RuntimeConfigPath) {
         Copy-Item -LiteralPath $paths.RuntimeConfigPath -Destination (Join-Path $outDir 'config.json') -Force
     }
-    if (Test-Path -LiteralPath $paths.ErrorLogPath) {
-        Copy-Item -LiteralPath $paths.ErrorLogPath -Destination (Join-Path $outDir 'errors.log') -Force
+    $errorLogDir = Split-Path -Parent $paths.ErrorLogPath
+    if (Test-Path -LiteralPath $errorLogDir) {
+        # Per-day errors-yyyy-MM-dd.log files (and a legacy errors.log, if any).
+        Get-ChildItem -LiteralPath $errorLogDir -File -Filter 'errors*.log' -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $outDir $_.Name) -Force }
     }
     try {
         $sigPath = Join-Path $env:ProgramData 'LoginTimeLogger\lock-signal.json'
@@ -531,7 +534,7 @@ try {
         '  06-probe-summary.txt     - probe True/False + SignalFile counts + tail'
         '  wts-target-probe.log     - full continuous SessionQuery probe'
         '  LoginTimeLogs\           - copy of monitor day logs / state / service.log'
-        '  config.json / errors.log - runtime config and error log (if present)'
+        '  config.json / errors-*.log - runtime config and per-day error logs (if present)'
         '  lock-signal.json         - SessionSwitch signal file (if watcher running)'
         ''
         'Share this whole folder (zip) for analysis.'

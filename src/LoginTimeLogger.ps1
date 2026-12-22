@@ -15,7 +15,8 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 # Initialize before any Write-LoggerEvent call (StrictMode forbids reading unset script vars).
-$script:ServiceLogPath = $null
+# LogDirectory for the per-day service-yyyy-MM-dd.log ($null = not set up yet).
+$script:ServiceLogDirectory = $null
 $script:DebugLogPath = $null
 $script:InstanceMutex = $null
 $script:InstallRoot = $null
@@ -79,13 +80,14 @@ function Write-LoggerEvent {
     # (Read-UpdateState, Sync-UpdateRepository, Read-State) would
     # otherwise receive Object[] and StrictMode property sets fail.
     Write-Host $line
-    if (-not [string]::IsNullOrWhiteSpace([string]$script:ServiceLogPath)) {
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:ServiceLogDirectory)) {
+        $serviceLogPath = Get-ServiceLogPath -LogDirectory $script:ServiceLogDirectory
         try {
-            Add-Content -LiteralPath $script:ServiceLogPath -Value $line -Encoding UTF8
+            Add-Content -LiteralPath $serviceLogPath -Value $line -Encoding UTF8
         }
         catch {
             $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'LoginTimeLogger' -Context (
-                "Write-LoggerEvent failed writing to '{0}'" -f $script:ServiceLogPath)
+                "Write-LoggerEvent failed writing to '{0}'" -f $serviceLogPath)
         }
     }
     if ($Level -eq 'ERROR' -or $Level -eq 'WARN') {
@@ -3130,11 +3132,11 @@ try {
         -AdministratorProfile $config.AdministratorProfile `
         -AdminUsername $config.AdminUsername
 
-    $script:ServiceLogPath = Join-Path $config.LogDirectory 'service.log'
+    $script:ServiceLogDirectory = [string]$config.LogDirectory
     $script:DebugLogPath = Join-Path $config.LogDirectory 'debug.log'
     Write-DebugLog -Source 'LoginTimeLogger' -Message (
         "monitor start; DebugLogPath={0}; ServiceLogPath={1}; TargetUsername={2}" -f `
-            $script:DebugLogPath, $script:ServiceLogPath, $config.TargetUsername)
+            $script:DebugLogPath, (Get-ServiceLogPath -LogDirectory $script:ServiceLogDirectory), $config.TargetUsername)
     $summaryPath = Get-SummaryPath -LogDirectory $config.LogDirectory
     try {
         if (Repair-UnlockedTimeSummaryCsv -Path $summaryPath) {

@@ -171,8 +171,8 @@ try {
                 ($lastTaskResult -eq $schedTaskReady -and $taskState -eq 'Ready') -or
                 ($lastTaskResult -eq $schedInstanceRunning)
             if (-not $lastResultOk) {
-                Write-Host ("WARNING: Task last result {0} ({1}) looks like a failure. Check '{2}\service.log', '{3}', and Task Scheduler history." -f `
-                        $lastTaskResult, $resultHex, $logDirectory, (Get-ErrorLogPath)) -ForegroundColor Yellow
+                Write-Host ("WARNING: Task last result {0} ({1}) looks like a failure. Check '{2}', '{3}', and Task Scheduler history." -f `
+                        $lastTaskResult, $resultHex, (Get-ServiceLogPath -LogDirectory $logDirectory), (Get-ErrorLogPath)) -ForegroundColor Yellow
             }
         }
         else {
@@ -369,7 +369,7 @@ try {
     $statePath = Join-Path $logDirectory 'state.json'
     $summaryPath = Join-Path $logDirectory 'unlocked-time-summary.csv'
     $todayLog = Join-Path $logDirectory ('unlocked-time-{0:yyyy-MM-dd}.log' -f (Get-Date))
-    $serviceLog = Join-Path $logDirectory 'service.log'
+    $serviceLog = Get-ServiceLogPath -LogDirectory $logDirectory
 
     if (Test-Path -LiteralPath $statePath) {
         try {
@@ -419,7 +419,7 @@ try {
 
     if (Test-Path -LiteralPath $serviceLog) {
         try {
-            Write-Host '--- service.log errors/warnings (last 20 matching lines) ---'
+            Write-Host ('--- {0} errors/warnings (last 20 matching lines) ---' -f (Split-Path -Leaf $serviceLog))
             Select-String -LiteralPath $serviceLog -Pattern '\[(ERROR|WARN)\]' -ErrorAction Stop |
                 Select-Object -Last 20 |
                 ForEach-Object { $_.Line }
@@ -434,10 +434,11 @@ try {
     if (Test-Path -LiteralPath $errorLogPath) {
         try {
             if ($monitorHealthy) {
-                Write-Host '--- errors.log (last 20 lines; may include older failures; monitor currently healthy) ---'
+                Write-Host ('--- {0} (last 20 lines; may include older failures; monitor currently healthy) ---' -f `
+                        (Split-Path -Leaf $errorLogPath))
             }
             else {
-                Write-Host '--- errors.log (last 20 lines) ---'
+                Write-Host ('--- {0} (last 20 lines) ---' -f (Split-Path -Leaf $errorLogPath))
             }
             Get-Content -LiteralPath $errorLogPath -Tail 20 -ErrorAction Stop
         }

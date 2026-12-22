@@ -130,7 +130,7 @@ SCP on lock (optional)
 Disabled by default (ScpOnLockEnabled=false). When enabled, on every lock
 (or leaving unlocked-active) the monitor copies via OpenSSH scp:
   - the two newest unlocked-time-*.log files under LogDirectory
-  - all error logs (errors.log / *error*.log)
+  - today's and yesterday's errors-YYYY-MM-DD.log and service-YYYY-MM-DD.log
 to ScpUser@ScpHost:ScpRemoteDirectory/ using key-based auth only.
 Default identity file (if ScpIdentityFile is empty):
   <AdministratorProfile>\LoginTimeLogger\ssh\id_ed25519
@@ -237,7 +237,7 @@ Files:
   unlocked-time-summary.csv     - completed-day totals
   Use .\scripts\Get-LockedTime.ps1 to estimate locked/away time from log transitions.
   state.json                    - current-day running total
-  service.log                   - diagnostics
+  service-YYYY-MM-DD.log        - diagnostics (one file per day)
 
 Daily log fields (unlocked-time-YYYY-MM-DD.log):
   cumulative_today=
@@ -309,11 +309,11 @@ Troubleshooting
 
 - Any script error:
   Failures print a detailed ERROR DETAILS block to the screen and append
-  the same text to a separate Administrator error log:
-    <AdministratorProfile>\LoginTimeLogger\errors.log
-  Monitor operational messages also go to LoginTimeLogs\service.log.
+  the same text to a separate Administrator error log (one file per day):
+    <AdministratorProfile>\LoginTimeLogger\errors-YYYY-MM-DD.log
+  Monitor operational messages also go to LoginTimeLogs\service-YYYY-MM-DD.log.
   If the admin profile path is not writable, a TEMP fallback is used:
-    %TEMP%\LoginTimeLogger\errors.log
+    %TEMP%\LoginTimeLogger\errors-YYYY-MM-DD.log
 
 - Install says AdminUsername or TargetUsername is missing:
   Pass both arguments, for example:

@@ -3,12 +3,12 @@
 #
 # Every error/warning is printed to the screen and appended to a separate file
 # under the Administrator profile:
-#   <AdministratorProfile>\LoginTimeLogger\errors.log
+#   <AdministratorProfile>\LoginTimeLogger\errors-yyyy-MM-dd.log (one file per day)
 #
 # FATAL errors must use Write-FatalError (or Write-ErrorMessage -Level ERROR /
 # Write-VerboseError without -Level Warning). That path always:
 #   1) prints to the screen
-#   2) appends to errors.log
+#   2) appends to today's errors-yyyy-MM-dd.log
 #   3) sends an SMTP alert when smtp.json is enabled (see Common-Smtp.ps1)
 #
 # WARN-level messages are screen+log only (no auto-email) unless the caller
@@ -568,14 +568,48 @@ function Initialize-ErrorLog {
         }
     }
 
-    return $script:LoginTimeErrorLogPath
+    return (ConvertTo-DatedLogPath -Path $script:LoginTimeErrorLogPath)
+}
+
+function ConvertTo-DatedLogPath {
+    <#
+      Per-day log file name: 'DIR\errors.log' -> 'DIR\errors-yyyy-MM-dd.log'.
+      A name that already ends in -yyyy-MM-dd is re-dated, not dated twice.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [datetime]$Date = (Get-Date)
+    )
+    $dir = Split-Path -Parent $Path
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($Path) -replace '-\d{4}-\d{2}-\d{2}$', ''
+    $ext = [System.IO.Path]::GetExtension($Path)
+    $leaf = '{0}-{1:yyyy-MM-dd}{2}' -f $base, $Date, $ext
+    if ([string]::IsNullOrEmpty($dir)) {
+        return $leaf
+    }
+    return (Join-Path $dir $leaf)
 }
 
 function Get-ErrorLogPath {
+    <#
+      Today's (or -Date's) error log: <configured dir>\errors-yyyy-MM-dd.log.
+    #>
+    param([datetime]$Date = (Get-Date))
     if ([string]::IsNullOrWhiteSpace($script:LoginTimeErrorLogPath)) {
         $null = Initialize-ErrorLog
     }
-    return $script:LoginTimeErrorLogPath
+    return (ConvertTo-DatedLogPath -Path $script:LoginTimeErrorLogPath -Date $Date)
+}
+
+function Get-ServiceLogPath {
+    <#
+      Today's (or -Date's) monitor diagnostics log: LogDirectory\service-yyyy-MM-dd.log.
+    #>
+    param(
+        [Parameter(Mandatory)][string]$LogDirectory,
+        [datetime]$Date = (Get-Date)
+    )
+    return (Join-Path $LogDirectory ('service-{0:yyyy-MM-dd}.log' -f $Date))
 }
 
 function Clear-LoginTimeLoggerLogFile {
@@ -620,7 +654,7 @@ function Clear-LoginTimeLoggerLogFile {
 
 function Reset-LoginTimeLoggerOperationalLogs {
     <#
-      Clears errors.log and LogDirectory\service.log when paths are known.
+      Clears today's errors-yyyy-MM-dd.log and service-yyyy-MM-dd.log when paths are known.
       Returns the list of paths successfully cleared.
     #>
     param(
@@ -637,7 +671,7 @@ function Reset-LoginTimeLoggerOperationalLogs {
     }
 
     if (-not [string]::IsNullOrWhiteSpace($LogDirectory)) {
-        $serviceLog = Join-Path $LogDirectory 'service.log'
+        $serviceLog = Get-ServiceLogPath -LogDirectory $LogDirectory
         if (Clear-LoginTimeLoggerLogFile -Path $serviceLog) {
             $cleared.Add($serviceLog)
         }
@@ -664,7 +698,7 @@ function Write-ErrorLogFile {
     }
     catch {
         $fallbackDir = Join-Path $env:TEMP 'LoginTimeLogger'
-        $fallbackPath = Join-Path $fallbackDir 'errors.log'
+        $fallbackPath = Join-Path $fallbackDir ('errors-{0:yyyy-MM-dd}.log' -f (Get-Date))
         try {
             if (-not (Test-Path -LiteralPath $fallbackDir)) {
                 New-Item -ItemType Directory -Path $fallbackDir -Force | Out-Null

@@ -430,7 +430,7 @@ try {
     $null = Invoke-CapturedScript -ScriptPath $statusScript `
         -OutFile (Join-Path $outDir '03-status.txt')
 
-    Write-Journal -Message 'Collecting LoginTimeLogs / config / errors.log / lock-signal'
+    Write-Journal -Message 'Collecting LoginTimeLogs / config / errors-*.log / lock-signal'
     if (Test-Path -LiteralPath $paths.LogDirectory) {
         Copy-Item -Path (Join-Path $paths.LogDirectory '*') -Destination $logsDir -Force -ErrorAction SilentlyContinue
     }
@@ -440,8 +440,11 @@ try {
     if (Test-Path -LiteralPath $paths.RuntimeConfigPath) {
         Copy-Item -LiteralPath $paths.RuntimeConfigPath -Destination (Join-Path $outDir 'config.json') -Force
     }
-    if (Test-Path -LiteralPath $paths.ErrorLogPath) {
-        Copy-Item -LiteralPath $paths.ErrorLogPath -Destination (Join-Path $outDir 'errors.log') -Force
+    $errorLogDir = Split-Path -Parent $paths.ErrorLogPath
+    if (Test-Path -LiteralPath $errorLogDir) {
+        # Per-day errors-yyyy-MM-dd.log files (and a legacy errors.log, if any).
+        Get-ChildItem -LiteralPath $errorLogDir -File -Filter 'errors*.log' -ErrorAction SilentlyContinue |
+            ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $outDir $_.Name) -Force }
     }
     try {
         $sigPath = Join-Path $env:ProgramData 'LoginTimeLogger\lock-signal.json'
@@ -531,7 +534,7 @@ try {
         '  04-probe-summary.txt        - probe True/False + SignalFile counts + tail'
         '  wts-target-probe.log        - continuous SessionQuery samples (includes lock window)'
         '  LoginTimeLogs\              - monitor day logs / state / service.log'
-        '  config.json / errors.log    - runtime config and error log (if present)'
+        '  config.json / errors-*.log  - runtime config and per-day error logs (if present)'
         '  lock-signal.json            - SessionSwitch signal file (if watcher running)'
         ''
         'Share this whole folder (zip) for analysis.'
