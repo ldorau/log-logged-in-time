@@ -3922,7 +3922,8 @@ function Invoke-ScpCommandsFileExchange {
     $paths = Get-ScpCommandsLocalPaths -Config $Config
     Ensure-ScpCommandsLocalLayout -Paths $paths
 
-    $traceStamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+    # yyyy-MM-dd so the previous-day upload (*yyyy-MM-dd*) includes these logs.
+    $traceStamp = Get-Date -Format 'yyyy-MM-dd-HHmmss'
     $traceLogPath = Join-Path $paths.InboxDirectory (
         'commands-run-{0}.log' -f $traceStamp)
 
