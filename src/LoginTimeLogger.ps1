@@ -3329,14 +3329,6 @@ $script:LastBHistoryMissingWarnUtc = [datetime]::MinValue
 
 while ($true) {
     try {
-        # Daily (or postponed) self-update against GitHub tip.
-        try {
-            Invoke-LoginTimeLoggerUpdateCheck -Config $config -InstallRoot $installRoot -AdminAppDirectory $adminAppDirectory
-        }
-        catch {
-            $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'UpdateCheck' -Context 'Unexpected update-check failure'
-        }
-
         $nowLocal = Get-Date
         $nowUtc = [datetime]::UtcNow
         $today = $nowLocal.ToString('yyyy-MM-dd')
@@ -3420,6 +3412,25 @@ while ($true) {
                 $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'ScpDayLogs' -Context (
                     'Unexpected previous-day logs upload failure')
             }
+        }
+
+        # Daily (or postponed) self-update against GitHub tip. Runs after the day
+        # rollover and the unlocking re-enable: on a due day it also runs the
+        # DNS/DoH/VPN/SCP-Allow reconciles (~2 min), which must not keep the
+        # target account disabled after a resume into a new day.
+        try {
+            Invoke-LoginTimeLoggerUpdateCheck -Config $config -InstallRoot $installRoot -AdminAppDirectory $adminAppDirectory
+        }
+        catch {
+            $null = Write-VerboseError -ErrorRecord $_ -Level Warning -Source 'UpdateCheck' -Context 'Unexpected update-check failure'
+        }
+        # Re-read the clock so the lock/quota logic below does not use a time from
+        # before the update check. Across midnight keep the old values: $today and
+        # $state.Date stay consistent and the next poll does the rollover.
+        $afterUpdateLocal = Get-Date
+        if ($afterUpdateLocal.ToString('yyyy-MM-dd') -eq $today) {
+            $nowLocal = $afterUpdateLocal
+            $nowUtc = [datetime]::UtcNow
         }
 
         $wallElapsed = ($nowUtc - $lastPollUtc).TotalSeconds
