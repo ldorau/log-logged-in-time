@@ -215,7 +215,7 @@ try {
     $wasDisabled = (($flags -band $ADS_UF_ACCOUNTDISABLE) -ne 0)
     if ($wasDisabled) {
         $account.UserFlags.Value = ($flags -band (-bnot $ADS_UF_ACCOUNTDISABLE))
-        $account.SetInfo()
+        $null = $account.SetInfo()
         Write-Host ("Account '{0}' enabled; the user can unlock the screen again." -f $user) -ForegroundColor Green
     }
     else {

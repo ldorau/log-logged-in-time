@@ -3650,7 +3650,9 @@ function Set-TargetUserUnlockingEnabled {
         else {
             $account.UserFlags.Value = ($flags -bor $ADS_UF_ACCOUNTDISABLE)
         }
-        $account.SetInfo()
+        # The ADSI adapter emits $null for SetInfo(); unassigned it would make
+        # this function return @($null, @{...}) and break $result.Ok (StrictMode).
+        $null = $account.SetInfo()
     }
     catch {
         return @{ Ok = $false; Changed = $false; Detail = (
